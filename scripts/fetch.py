@@ -76,8 +76,13 @@ PARA_DATABASES = {
 }
 MANAGED_SECTIONS = ["diary", *PARA_DATABASES.keys()]
 NAMU_FOOTNOTE_LINK_RE = re.compile(
-    r"\[\[(\d+)\]\]\((https://namu\.wiki/w/[^)\s]*#fn-\d+)\)"
+    r"\[\[([^\]\n]+)\]\]\((https://namu\.wiki/w/[^)\s]*#(?:r?fn)-[^)\s]+)\)"
 )
+FRONTMATTER_NOTION_URL_RE = re.compile(
+    r"(^|\n)(source|notion_url):\s*(https://(?:www\.)?notion\.so/\S+)"
+)
+NOTION_URL_MARKER = "notion.so/"
+NOTION_PAGE_ID_RE = re.compile(r"([0-9a-fA-F]{32})")
 
 
 # ── Notion API ────────────────────────────────────────────────────────────────
@@ -147,71 +152,230 @@ def sanitize_obsidian_markdown(content: str) -> str:
     )
 
 
+def normalize_notion_page_id(value: str) -> str | None:
+    if not value:
+        return None
+    sanitized = value.replace("-", "")
+    matches = NOTION_PAGE_ID_RE.findall(sanitized)
+    if not matches:
+        return None
+    return matches[-1].lower()
+
+
+def extract_notion_page_id(value: str) -> str | None:
+    if not value or NOTION_URL_MARKER not in value:
+        return None
+    return normalize_notion_page_id(value)
+
+
+def to_vault_link_target(path: Path) -> str:
+    return path.relative_to(VAULT).with_suffix("").as_posix()
+
+
+def unique_target(targets: list[str]) -> str | None:
+    if len(targets) == 1:
+        return targets[0]
+    return None
+
+
+def build_local_link_index() -> dict:
+    local_by_page_id: dict[str, str] = {}
+    notes_by_slug: dict[str, set[str]] = {}
+    notes_root = VAULT / "notes"
+
+    if notes_root.exists():
+        for path in notes_root.rglob("*.md"):
+            if not path.is_file():
+                continue
+            notes_by_slug.setdefault(to_slug(path.stem), set()).add(
+                to_vault_link_target(path)
+            )
+
+    for path in VAULT.rglob("*.md"):
+        if ".obsidian" in path.parts or not path.is_file():
+            continue
+        try:
+            head = path.read_text(encoding="utf-8")[:4000]
+        except Exception:
+            continue
+        match = FRONTMATTER_NOTION_URL_RE.search(head)
+        if not match:
+            continue
+        page_id = extract_notion_page_id(match.group(3))
+        if page_id and page_id not in local_by_page_id:
+            local_by_page_id[page_id] = to_vault_link_target(path)
+
+    return {
+        "local_by_page_id": local_by_page_id,
+        "notes_by_slug": {
+            slug: sorted(targets)
+            for slug, targets in notes_by_slug.items()
+        },
+    }
+
+
+def build_future_mirror_target(section: str, page: dict) -> str:
+    rel_path = Path("mirror") / build_output_relpath(section, page)
+    return rel_path.with_suffix("").as_posix()
+
+
+def build_future_link_index(
+    diary_pages: list[dict],
+    all_pages: dict[str, list[dict]],
+) -> dict[str, str]:
+    future_by_page_id: dict[str, str] = {}
+
+    for page in diary_pages:
+        page_id = normalize_notion_page_id(page.get("id", ""))
+        if page_id:
+            future_by_page_id[page_id] = build_future_mirror_target("diary", page)
+
+    for section, pages in all_pages.items():
+        for page in pages:
+            page_id = normalize_notion_page_id(page.get("id", ""))
+            if page_id:
+                future_by_page_id[page_id] = build_future_mirror_target(section, page)
+
+    return future_by_page_id
+
+
+def build_link_context(diary_pages: list[dict], all_pages: dict[str, list[dict]]) -> dict:
+    local_index = build_local_link_index()
+    return {
+        **local_index,
+        "future_by_page_id": build_future_link_index(diary_pages, all_pages),
+    }
+
+
+def resolve_obsidian_page_link(
+    text: str,
+    page_id: str,
+    link_context: dict | None = None,
+) -> str | None:
+    if not page_id or link_context is None:
+        return None
+
+    target = link_context["local_by_page_id"].get(page_id)
+    if not target and text:
+        target = unique_target(link_context["notes_by_slug"].get(to_slug(text), []))
+    if not target:
+        target = link_context["future_by_page_id"].get(page_id)
+    if not target:
+        return None
+
+    alias = text or page_id
+    return f"[[{target}|{alias}]]"
+
+
+def resolve_obsidian_href(
+    text: str,
+    href: str,
+    link_context: dict | None = None,
+) -> str | None:
+    if not href or link_context is None:
+        return None
+
+    page_id = extract_notion_page_id(href)
+    return resolve_obsidian_page_link(text, page_id or "", link_context)
+
+
+def extract_rich_text_reference_id(rt: dict) -> str | None:
+    href_page_id = extract_notion_page_id(rt.get("href", ""))
+    if href_page_id:
+        return href_page_id
+
+    mention = rt.get("mention") or {}
+    mention_type = mention.get("type")
+    if mention_type == "page":
+        return normalize_notion_page_id((mention.get("page") or {}).get("id", ""))
+
+    return None
+
+
 # ── 블록 → 마크다운 ────────────────────────────────────────────────────────────
 
-def rich_text_to_md(rich_texts: list[dict]) -> str:
+def rich_text_to_md(rich_texts: list[dict], link_context: dict | None = None) -> str:
     parts = []
     for rt in rich_texts:
-        text = rt.get("plain_text", "")
+        plain_text = rt.get("plain_text", "")
         ann = rt.get("annotations", {})
+        href = rt.get("href")
+        reference_id = extract_rich_text_reference_id(rt)
+        text = resolve_obsidian_page_link(plain_text, reference_id or "", link_context)
+        if text is None:
+            if href:
+                text = f"[{plain_text}]({href})"
+            else:
+                text = plain_text
         if ann.get("bold"):          text = f"**{text}**"
         if ann.get("italic"):        text = f"*{text}*"
         if ann.get("strikethrough"): text = f"~~{text}~~"
         if ann.get("code"):          text = f"`{text}`"
-        if rt.get("href"):           text = f"[{text}]({rt['href']})"
         parts.append(text)
     return "".join(parts)
 
 
-def block_to_md(block: dict, depth: int = 0) -> str:
+def block_to_md(
+    block: dict,
+    depth: int = 0,
+    link_context: dict | None = None,
+) -> str:
     btype = block.get("type", "")
     indent = "  " * depth
     data = block.get(btype, {})
 
     if btype == "paragraph":
-        text = rich_text_to_md(data.get("rich_text", []))
+        text = rich_text_to_md(data.get("rich_text", []), link_context=link_context)
         return f"{indent}{text}\n" if text.strip() else "\n"
     if btype in ("heading_1", "heading_2", "heading_3"):
         level = int(btype[-1])
-        return f"\n{'#' * level} {rich_text_to_md(data.get('rich_text', []))}\n\n"
+        return f"\n{'#' * level} {rich_text_to_md(data.get('rich_text', []), link_context=link_context)}\n\n"
     if btype == "bulleted_list_item":
-        return f"{indent}- {rich_text_to_md(data.get('rich_text', []))}\n"
+        return f"{indent}- {rich_text_to_md(data.get('rich_text', []), link_context=link_context)}\n"
     if btype == "numbered_list_item":
-        return f"{indent}1. {rich_text_to_md(data.get('rich_text', []))}\n"
+        return f"{indent}1. {rich_text_to_md(data.get('rich_text', []), link_context=link_context)}\n"
     if btype == "to_do":
         checked = "x" if data.get("checked") else " "
-        return f"{indent}- [{checked}] {rich_text_to_md(data.get('rich_text', []))}\n"
+        return f"{indent}- [{checked}] {rich_text_to_md(data.get('rich_text', []), link_context=link_context)}\n"
     if btype == "quote":
-        return f"{indent}> {rich_text_to_md(data.get('rich_text', []))}\n"
+        return f"{indent}> {rich_text_to_md(data.get('rich_text', []), link_context=link_context)}\n"
     if btype == "callout":
         icon = data.get("icon", {})
         emoji = icon.get("emoji", "💡") if icon.get("type") == "emoji" else "💡"
-        return f"{indent}> {emoji} {rich_text_to_md(data.get('rich_text', []))}\n"
+        return f"{indent}> {emoji} {rich_text_to_md(data.get('rich_text', []), link_context=link_context)}\n"
     if btype == "code":
         lang = data.get("language", "")
-        return f"```{lang}\n{rich_text_to_md(data.get('rich_text', []))}\n```\n"
+        return f"```{lang}\n{rich_text_to_md(data.get('rich_text', []), link_context=link_context)}\n```\n"
     if btype == "divider":
         return "---\n"
     if btype == "image":
         url = data.get("external", {}).get("url") or data.get("file", {}).get("url", "")
-        caption = rich_text_to_md(data.get("caption", []))
+        caption = rich_text_to_md(data.get("caption", []), link_context=link_context)
         return f"![{caption}]({url})\n"
     if btype == "toggle":
-        text = rich_text_to_md(data.get("rich_text", []))
+        text = rich_text_to_md(data.get("rich_text", []), link_context=link_context)
         return f"{indent}<details><summary>{text}</summary>\n"
     return ""
 
 
-def blocks_to_markdown(blocks: list[dict], depth: int = 0) -> str:
+def blocks_to_markdown(
+    blocks: list[dict],
+    depth: int = 0,
+    link_context: dict | None = None,
+) -> str:
     lines = []
     for block in blocks:
-        md = block_to_md(block, depth)
+        md = block_to_md(block, depth, link_context=link_context)
         if md:
             lines.append(md)
         if block.get("has_children"):
             try:
                 children = get_blocks(block["id"])
-                child_md = blocks_to_markdown(children, depth + 1)
+                child_md = blocks_to_markdown(
+                    children,
+                    depth + 1,
+                    link_context=link_context,
+                )
                 if child_md:
                     lines.append(child_md)
                     if block.get("type") == "toggle":
@@ -393,7 +557,10 @@ def sync_state_section(
 
 # ── diary ─────────────────────────────────────────────────────────────────────
 
-def page_to_mirror(page: dict) -> tuple[str, str]:
+def page_to_mirror(
+    page: dict,
+    link_context: dict | None = None,
+) -> tuple[str, str]:
     props = page["properties"]
     title_rt = props.get("제목", {}).get("title", [])
     title = rich_text_to_md(title_rt) if title_rt else "(제목 없음)"
@@ -402,7 +569,10 @@ def page_to_mirror(page: dict) -> tuple[str, str]:
     highlight = rich_text_to_md(highlight_rt) if highlight_rt else ""
     favorite = props.get("즐겨찾기", {}).get("checkbox", False)
     notion_url = page["url"]
-    body = blocks_to_markdown(get_blocks(page["id"])).strip()
+    body = blocks_to_markdown(
+        get_blocks(page["id"]),
+        link_context=link_context,
+    ).strip()
     filename = build_filename(title, date)
     highlight_line = f'highlight: "{highlight}"' if highlight else 'highlight: ""'
     highlight_body = f"\n**하이라이트:** {highlight}\n" if highlight else ""
@@ -424,12 +594,19 @@ tags: [일기]
     return filename, content
 
 
-def fetch_diary(overwrite: bool, limit: int | None = None) -> tuple[list[dict], dict]:
-    DIARY_DIR.mkdir(parents=True, exist_ok=True)
+def query_diary_pages(limit: int | None = None) -> list[dict]:
     print("일기 조회 중..." + (f" [최대 {limit}개]" if limit else ""))
     pages = query_db(NOTION_DIARY_DB_ID, sort_by_date=True, limit=limit)
     print(f"  {len(pages)}개 항목 발견")
+    return pages
 
+
+def fetch_diary(
+    pages: list[dict],
+    overwrite: bool,
+    link_context: dict | None = None,
+) -> dict:
+    DIARY_DIR.mkdir(parents=True, exist_ok=True)
     counts = {"written": 0, "skipped": 0, "errors": 0}
     for page in pages:
         props = page["properties"]
@@ -444,7 +621,7 @@ def fetch_diary(overwrite: bool, limit: int | None = None) -> tuple[list[dict], 
 
         print(f"  → {filename}")
         try:
-            filename, content = page_to_mirror(page)
+            filename, content = page_to_mirror(page, link_context=link_context)
             content = sanitize_obsidian_markdown(content)
             (DIARY_DIR / filename).write_text(content, encoding="utf-8")
             counts["written"] += 1
@@ -455,7 +632,7 @@ def fetch_diary(overwrite: bool, limit: int | None = None) -> tuple[list[dict], 
     if counts["skipped"]:
         print(f"  {counts['skipped']}개 스킵 (이미 존재)")
 
-    return pages, counts
+    return counts
 
 
 # ── PARA ──────────────────────────────────────────────────────────────────────
@@ -552,7 +729,11 @@ notion_url: {page["url"]}
     return build_filename(title), content
 
 
-def project_to_mirror(page: dict, lookup: dict) -> tuple[str, str]:
+def project_to_mirror(
+    page: dict,
+    lookup: dict,
+    link_context: dict | None = None,
+) -> tuple[str, str]:
     props = page["properties"]
     title  = get_title(page)
     status = get_status(props)
@@ -563,7 +744,10 @@ def project_to_mirror(page: dict, lookup: dict) -> tuple[str, str]:
     tasks  = resolve_relations((props.get("할 일") or {}).get("relation", []), lookup)
     notes  = resolve_relations((props.get("노트") or {}).get("relation", []), lookup)
     try:
-        body = blocks_to_markdown(get_blocks(page["id"])).strip()
+        body = blocks_to_markdown(
+            get_blocks(page["id"]),
+            link_context=link_context,
+        ).strip()
     except Exception:
         body = ""
     content = f"""---
@@ -645,7 +829,11 @@ notion_url: {page["url"]}
     return filename, content
 
 
-def note_to_mirror(page: dict, lookup: dict) -> tuple[str, str]:
+def note_to_mirror(
+    page: dict,
+    lookup: dict,
+    link_context: dict | None = None,
+) -> tuple[str, str]:
     props = page["properties"]
     title       = get_title(page)
     note_status = get_status(props, "노트 상태")
@@ -655,7 +843,10 @@ def note_to_mirror(page: dict, lookup: dict) -> tuple[str, str]:
     projects      = resolve_relations((props.get("프로젝트") or {}).get("relation", []), lookup)
     related_notes = resolve_relations((props.get("연결된 노트") or {}).get("relation", []), lookup)
     try:
-        body = blocks_to_markdown(get_blocks(page["id"])).strip()
+        body = blocks_to_markdown(
+            get_blocks(page["id"]),
+            link_context=link_context,
+        ).strip()
     except Exception:
         body = ""
     content = f"""---
@@ -688,26 +879,33 @@ notion_url: {page["url"]}
     return build_filename(title), content
 
 
-def fetch_para(overwrite: bool, limit: int | None = None):
-    for db_key in PARA_DATABASES:
-        (MIRROR / db_key).mkdir(parents=True, exist_ok=True)
-
+def query_para_pages(limit: int | None = None) -> dict[str, list[dict]]:
     print("PARA 조회 중..." + (f" [DB별 최대 {limit}개]" if limit else ""))
-    all_pages = {}
+    all_pages: dict[str, list[dict]] = {}
     for db_key, db_info in PARA_DATABASES.items():
         print(f"  {db_info['label']}...", end=" ", flush=True)
         pages = query_db(db_info["id"], label=db_info["label"], limit=limit)
         all_pages[db_key] = pages
         print(f"총 {len(pages)}개")
+    return all_pages
+
+
+def fetch_para(
+    all_pages: dict[str, list[dict]],
+    overwrite: bool,
+    link_context: dict | None = None,
+) -> dict:
+    for db_key in PARA_DATABASES:
+        (MIRROR / db_key).mkdir(parents=True, exist_ok=True)
 
     lookup = build_lookup(all_pages)
 
     converters = {
         "areas":    lambda p: area_to_mirror(p, lookup),
         "goals":    lambda p: goal_to_mirror(p, lookup),
-        "projects": lambda p: project_to_mirror(p, lookup),
+        "projects": lambda p: project_to_mirror(p, lookup, link_context=link_context),
         "tasks":    lambda p: task_to_mirror(p, lookup),
-        "notes":    lambda p: note_to_mirror(p, lookup),
+        "notes":    lambda p: note_to_mirror(p, lookup, link_context=link_context),
     }
 
     counts = {"written": 0, "skipped": 0, "errors": 0}
@@ -731,7 +929,7 @@ def fetch_para(overwrite: bool, limit: int | None = None):
             if i % 100 == 0 or i == total:
                 print(f"  {i}/{total}", flush=True)
 
-    return all_pages, counts
+    return counts
 
 
 # ── main ──────────────────────────────────────────────────────────────────────
@@ -757,13 +955,30 @@ def main():
     if args.prune:
         print("--prune 는 이제 기본 동작입니다.\n")
 
-    # diary
-    diary_pages, diary_counts = fetch_diary(overwrite, limit=limit)
+    # diary / PARA query
+    diary_pages = query_diary_pages(limit=limit)
 
     print()
 
-    # PARA
-    all_pages, para_counts = fetch_para(overwrite, limit=limit)
+    all_pages = query_para_pages(limit=limit)
+    link_context = build_link_context(diary_pages, all_pages)
+
+    print()
+
+    # write mirror files
+    diary_counts = fetch_diary(
+        diary_pages,
+        overwrite,
+        link_context=link_context,
+    )
+
+    print()
+
+    para_counts = fetch_para(
+        all_pages,
+        overwrite,
+        link_context=link_context,
+    )
 
     legacy_index = MIRROR / "index.md"
     if legacy_index.exists():
