@@ -20,11 +20,38 @@ from pathlib import Path
 from urllib.parse import quote
 
 import requests
-from dotenv import load_dotenv
+from dotenv import dotenv_values
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ENV_FILE = PROJECT_ROOT / ".env"
-load_dotenv(ENV_FILE, override=True)
+ENV_LOCAL_FILE = PROJECT_ROOT / ".env.local"
+
+
+def load_project_env() -> None:
+    layered_values: dict[str, str] = {}
+
+    for env_file in (ENV_FILE, ENV_LOCAL_FILE):
+        if not env_file.exists():
+            continue
+        for key, value in dotenv_values(env_file).items():
+            if value is not None:
+                layered_values[key] = value
+
+    for key, value in layered_values.items():
+        os.environ.setdefault(key, value)
+
+
+def require_env(name: str) -> str:
+    value = os.environ.get(name, "").strip()
+    if value:
+        return value
+    raise RuntimeError(
+        f"Missing required env var '{name}'. "
+        "Set it in the process environment or an untracked .env/.env.local file."
+    )
+
+
+load_project_env()
 
 
 Page = dict
@@ -88,10 +115,10 @@ def resolve_vault_path(raw_path: str) -> Path:
 
     return candidate
 
-NOTION_API_KEY = os.environ["NOTION_API_KEY"]
-NOTION_DIARY_DB_ID = os.environ["NOTION_DIARY_DB_ID"]
-NOTION_DIARYBOOKS_DB_ID = os.environ["NOTION_DIARYBOOKS_DB_ID"]
-RAW_VAULT = os.environ["OBSIDIAN_VAULT"]
+NOTION_API_KEY = require_env("NOTION_API_KEY")
+NOTION_DIARY_DB_ID = require_env("NOTION_DIARY_DB_ID")
+NOTION_DIARYBOOKS_DB_ID = require_env("NOTION_DIARYBOOKS_DB_ID")
+RAW_VAULT = require_env("OBSIDIAN_VAULT")
 VAULT = resolve_vault_path(RAW_VAULT)
 PATHS = MirrorPaths(
     vault=VAULT,
@@ -113,11 +140,11 @@ HEADERS = {
 
 PARA_DATABASES = {
     "diarybooks": {"id": NOTION_DIARYBOOKS_DB_ID,             "label": "일기장"},
-    "areas":    {"id": os.environ["NOTION_AREAS_DB_ID"],    "label": "영역·자원"},
-    "goals":    {"id": os.environ["NOTION_GOALS_DB_ID"],    "label": "목표"},
-    "projects": {"id": os.environ["NOTION_PROJECTS_DB_ID"], "label": "프로젝트"},
-    "tasks":    {"id": os.environ["NOTION_TASKS_DB_ID"],    "label": "할일"},
-    "notes":    {"id": os.environ["NOTION_NOTES_DB_ID"],    "label": "노트"},
+    "areas":    {"id": require_env("NOTION_AREAS_DB_ID"),    "label": "영역·자원"},
+    "goals":    {"id": require_env("NOTION_GOALS_DB_ID"),    "label": "목표"},
+    "projects": {"id": require_env("NOTION_PROJECTS_DB_ID"), "label": "프로젝트"},
+    "tasks":    {"id": require_env("NOTION_TASKS_DB_ID"),    "label": "할일"},
+    "notes":    {"id": require_env("NOTION_NOTES_DB_ID"),    "label": "노트"},
 }
 MANAGED_SECTIONS = ["diary", *PARA_DATABASES.keys()]
 NAMU_FOOTNOTE_LINK_RE = re.compile(

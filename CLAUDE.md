@@ -4,8 +4,8 @@
 
 - venv: `$VENV/bin/python` (예: `~/.venv` 또는 `~/py_venv/.venv`)
 - 스크립트: `$PROJECT_ROOT/scripts/fetch.py`
-- 설정: `$PROJECT_ROOT/.env` (`.env.example` 참고)
-- Obsidian vault: `$OBSIDIAN_VAULT` (.env에 설정)
+- 설정: 비추적 `$PROJECT_ROOT/.env.local` 또는 프로세스 환경 변수 (`.env.example` 참고)
+- Obsidian vault: `$OBSIDIAN_VAULT` (`.env.local` 또는 환경 변수에 설정)
 - mirror 디렉토리: `$OBSIDIAN_VAULT/mirror/`
 
 ## 스크립트 실행
@@ -63,13 +63,16 @@ tags: [일기]
 
 ## Notion DB
 
+실제 Notion DB ID, 토큰, 개인 식별자는 추적 파일에 적지 않는다. 로컬 비추적 설정 파일(`.env.local`/`.env`) 또는 배포 환경 변수에만 둔다.
+
 - DB: 일기
-- ID: `NOTION_DIARY_DB_ID`
+- ENV: `NOTION_DIARY_DB_ID`
 - 주요 프로퍼티: 날짜, 제목, 오늘의 하이라이트, 기분, 즐겨찾기, 일기장
 - 본문 섹션: Story / Feelings / Decisions / Insights / Actions
 - DB: 일기장
-- ID: `NOTION_DIARYBOOKS_DB_ID`
+- ENV: `NOTION_DIARYBOOKS_DB_ID`
 - 주요 프로퍼티: 이름, 일기
+- PARA DB ENV: `NOTION_AREAS_DB_ID`, `NOTION_GOALS_DB_ID`, `NOTION_PROJECTS_DB_ID`, `NOTION_TASKS_DB_ID`, `NOTION_NOTES_DB_ID`
 
 ## 운영 규칙
 
@@ -77,7 +80,8 @@ tags: [일기]
 2. **중복 처리 안전** — 같은 날짜 항목을 다시 실행하면 파일이 덮어쓰여진다 (최신 내용 반영)
 3. **삭제 동기화는 기본 동작** — 테스트 모드를 제외하고 `.state.json`에 기록된 미러 파일 중 현재 노션 결과에 없는 파일은 자동 삭제
 4. **log.md는 append-only** — 절대 수정하지 않음
-5. **피드백 → CLAUDE.md 업데이트** — 형식, 규칙 변경사항은 여기에 기록
+5. **실제 비밀값·개인 식별자 비커밋** — 토큰, DB ID, 사용자 고유 ID는 추적 파일 금지. `.env.local` 또는 배포 환경 변수만 사용
+6. **피드백 → CLAUDE.md 업데이트** — 형식, 규칙 변경사항은 여기에 기록
 
 ## 향후 확장 예정
 
