@@ -12,6 +12,7 @@ import sys
 import json
 import re
 import argparse
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -129,6 +130,8 @@ NOTION_URL_MARKER = "notion.so/"
 NOTION_PAGE_ID_RE = re.compile(r"([0-9a-fA-F]{32})")
 RELATION_PROPERTY_CACHE: dict[tuple[str, str], list[dict]] = {}
 SYNC_OVERLAP_SECONDS = 60
+NOTION_RETRY_ATTEMPTS = 4
+NOTION_RETRY_BACKOFF_SECONDS = 1.5
 
 
 def utc_now() -> datetime:
@@ -158,6 +161,65 @@ def parse_iso_datetime(value: str | None) -> datetime | None:
 
 def is_live_page(page: dict) -> bool:
     return not page.get("in_trash", False) and not page.get("archived", False)
+
+
+def notion_request(
+    method: str,
+    url: str,
+    *,
+    json_body: dict | None = None,
+    params: dict | None = None,
+    timeout: int = 30,
+    request_name: str = "Notion API",
+) -> requests.Response:
+    for attempt in range(1, NOTION_RETRY_ATTEMPTS + 1):
+        try:
+            resp = requests.request(
+                method,
+                url,
+                headers=HEADERS,
+                json=json_body,
+                params=params,
+                timeout=timeout,
+            )
+        except requests.RequestException as exc:
+            if attempt >= NOTION_RETRY_ATTEMPTS:
+                raise
+            wait_seconds = NOTION_RETRY_BACKOFF_SECONDS * attempt
+            print(
+                f"  {request_name} retry {attempt}/{NOTION_RETRY_ATTEMPTS - 1} "
+                f"after {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+            time.sleep(wait_seconds)
+            continue
+
+        if resp.ok:
+            return resp
+
+        should_retry = resp.status_code == 429 or 500 <= resp.status_code < 600
+        if should_retry and attempt < NOTION_RETRY_ATTEMPTS:
+            retry_after = resp.headers.get("Retry-After")
+            wait_seconds = (
+                float(retry_after)
+                if retry_after
+                else NOTION_RETRY_BACKOFF_SECONDS * attempt
+            )
+            print(
+                f"  {request_name} retry {attempt}/{NOTION_RETRY_ATTEMPTS - 1} "
+                f"after HTTP {resp.status_code}",
+                file=sys.stderr,
+            )
+            time.sleep(wait_seconds)
+            continue
+
+        print(
+            f"  {request_name} error {resp.status_code}: {resp.text}",
+            file=sys.stderr,
+        )
+        resp.raise_for_status()
+
+    raise RuntimeError(f"{request_name} exhausted retries without a response")
 
 
 def query_db(
@@ -200,10 +262,13 @@ def query_db_filtered(
             body["page_size"] = 100
         if cursor:
             body["start_cursor"] = cursor
-        resp = requests.post(url, headers=HEADERS, json=body, timeout=30)
-        if not resp.ok:
-            print(f"  API 오류 {resp.status_code}: {resp.text}", file=sys.stderr)
-        resp.raise_for_status()
+        resp = notion_request(
+            "POST",
+            url,
+            json_body=body,
+            timeout=30,
+            request_name=f"{label or 'database'} query",
+        )
         data = resp.json()
         batch = data["results"]
         if live_only:
@@ -226,8 +291,13 @@ def get_blocks(block_id: str) -> list[dict]:
         params = {"page_size": 100}
         if cursor:
             params["start_cursor"] = cursor
-        resp = requests.get(url, headers=HEADERS, params=params, timeout=30)
-        resp.raise_for_status()
+        resp = notion_request(
+            "GET",
+            url,
+            params=params,
+            timeout=30,
+            request_name=f"block children {block_id}",
+        )
         data = resp.json()
         blocks.extend(data["results"])
         has_more = data.get("has_more", False)
@@ -250,10 +320,13 @@ def get_relation_property_items(page_id: str, property_id: str) -> list[dict]:
         params = {"page_size": 100}
         if cursor:
             params["start_cursor"] = cursor
-        resp = requests.get(url, headers=HEADERS, params=params, timeout=30)
-        if not resp.ok:
-            print(f"  relation API 오류 {resp.status_code}: {resp.text}", file=sys.stderr)
-        resp.raise_for_status()
+        resp = notion_request(
+            "GET",
+            url,
+            params=params,
+            timeout=30,
+            request_name=f"relation property {page_id}/{property_id}",
+        )
         data = resp.json()
 
         if data.get("object") != "list":
@@ -1101,7 +1174,6 @@ def project_to_mirror(
     body = render_page_body(
         page,
         link_context=link_context,
-        suppress_errors=True,
     )
     content = f"""---
 title: "{title}"
@@ -1198,7 +1270,6 @@ def note_to_mirror(
     body = render_page_body(
         page,
         link_context=link_context,
-        suppress_errors=True,
         expand_toggles=note_status.strip() == "스택 노트",
     )
     content = f"""---
