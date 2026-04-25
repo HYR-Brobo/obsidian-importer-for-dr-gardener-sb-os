@@ -457,6 +457,7 @@ def block_to_md(
     block: dict,
     depth: int = 0,
     link_context: dict | None = None,
+    expand_toggles: bool = False,
 ) -> str:
     btype = block.get("type", "")
     indent = "  " * depth
@@ -492,6 +493,9 @@ def block_to_md(
         return f"![{caption}]({url})\n"
     if btype == "toggle":
         text = rich_text_to_md(data.get("rich_text", []), link_context=link_context)
+        if expand_toggles:
+            heading_level = min(depth + 3, 6)
+            return f"\n{'#' * heading_level} {text}\n\n" if text.strip() else ""
         return f"{indent}<details><summary>{text}</summary>\n"
     return ""
 
@@ -500,11 +504,17 @@ def blocks_to_markdown(
     blocks: list[dict],
     depth: int = 0,
     link_context: dict | None = None,
+    expand_toggles: bool = False,
 ) -> str:
     lines = []
     for block in blocks:
         try:
-            md = block_to_md(block, depth, link_context=link_context)
+            md = block_to_md(
+                block,
+                depth,
+                link_context=link_context,
+                expand_toggles=expand_toggles,
+            )
         except Exception as e:
             print(
                 f"  block render error ({block.get('type', 'unknown')}:{block.get('id', '')}): {e}",
@@ -516,14 +526,16 @@ def blocks_to_markdown(
         if block.get("has_children"):
             try:
                 children = get_blocks(block["id"])
+                child_depth = depth if expand_toggles and block.get("type") == "toggle" else depth + 1
                 child_md = blocks_to_markdown(
                     children,
-                    depth + 1,
+                    child_depth,
                     link_context=link_context,
+                    expand_toggles=expand_toggles,
                 )
                 if child_md:
                     lines.append(child_md)
-                    if block.get("type") == "toggle":
+                    if block.get("type") == "toggle" and not expand_toggles:
                         lines.append("</details>\n")
             except Exception as e:
                 lines.append(f"> ⚠️ 하위 블록 로드 실패: {e}\n")
@@ -602,11 +614,13 @@ def render_page_body(
     page: Page,
     link_context: dict | None = None,
     suppress_errors: bool = False,
+    expand_toggles: bool = False,
 ) -> str:
     try:
         return blocks_to_markdown(
             get_blocks(page["id"]),
             link_context=link_context,
+            expand_toggles=expand_toggles,
         ).strip()
     except Exception as e:
         if suppress_errors:
@@ -1188,6 +1202,7 @@ def note_to_mirror(
         page,
         link_context=link_context,
         suppress_errors=True,
+        expand_toggles=note_status.strip() == "스택 노트",
     )
     content = f"""---
 title: "{title}"
