@@ -5,3 +5,4 @@ second-os/
 __pycache__/
 *.pyc
 second-brain-os-skill
+.claude
