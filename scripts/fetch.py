@@ -1,0 +1,829 @@
+#!/usr/bin/env python3
+"""
+fetch.py — Notion → Obsidian mirror 복사
+
+사용법:
+  python fetch.py        # 없는 파일만 추가 (diary + PARA)
+  python fetch.py --all  # 전체 덮어쓰기 (diary + PARA)
+"""
+
+import os
+import sys
+import json
+import re
+import argparse
+from datetime import datetime
+from pathlib import Path, PurePosixPath
+
+import requests
+from dotenv import load_dotenv
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(PROJECT_ROOT / ".env")
+
+
+def resolve_vault_path(raw_path: str) -> Path:
+    raw_path = raw_path.strip()
+    normalized = raw_path.replace("\\", "/")
+
+    if os.name == "nt":
+        mnt_match = re.match(r"^/mnt/([a-zA-Z])/(.+)$", normalized)
+        if mnt_match:
+            mapped = Path(f"{mnt_match.group(1).upper()}:/{mnt_match.group(2)}")
+            if mapped.exists() or mapped.parent.exists():
+                return mapped
+
+        drive_match = re.match(r"^/([a-zA-Z])/(.+)$", normalized)
+        if drive_match:
+            mapped = Path(f"{drive_match.group(1).upper()}:/{drive_match.group(2)}")
+            if mapped.exists() or mapped.parent.exists():
+                return mapped
+
+        posix_parts = [part for part in PurePosixPath(normalized).parts if part not in ("/", "")]
+        if PROJECT_ROOT.name in posix_parts:
+            idx = posix_parts.index(PROJECT_ROOT.name)
+            mapped = PROJECT_ROOT.parent.joinpath(*posix_parts[idx:])
+            if mapped.exists() or mapped.parent.exists():
+                return mapped
+
+    candidate = Path(raw_path).expanduser()
+    if candidate.exists():
+        return candidate
+
+    return candidate
+
+NOTION_API_KEY = os.environ["NOTION_API_KEY"]
+NOTION_DIARY_DB_ID = os.environ["NOTION_DIARY_DB_ID"]
+RAW_VAULT = os.environ["OBSIDIAN_VAULT"]
+VAULT = resolve_vault_path(RAW_VAULT)
+MIRROR = VAULT / "mirror"
+DIARY_DIR = MIRROR / "diary"
+LOG_FILE = MIRROR / "log.md"
+STATE_FILE = MIRROR / ".state.json"
+
+HEADERS = {
+    "Authorization": f"Bearer {NOTION_API_KEY}",
+    "Notion-Version": "2022-06-28",
+    "Content-Type": "application/json",
+}
+
+PARA_DATABASES = {
+    "areas":    {"id": os.environ["NOTION_AREAS_DB_ID"],    "label": "영역·자원"},
+    "goals":    {"id": os.environ["NOTION_GOALS_DB_ID"],    "label": "목표"},
+    "projects": {"id": os.environ["NOTION_PROJECTS_DB_ID"], "label": "프로젝트"},
+    "tasks":    {"id": os.environ["NOTION_TASKS_DB_ID"],    "label": "할일"},
+    "notes":    {"id": os.environ["NOTION_NOTES_DB_ID"],    "label": "노트"},
+}
+MANAGED_SECTIONS = ["diary", *PARA_DATABASES.keys()]
+NAMU_FOOTNOTE_LINK_RE = re.compile(
+    r"\[\[(\d+)\]\]\((https://namu\.wiki/w/[^)\s]*#fn-\d+)\)"
+)
+
+
+# ── Notion API ────────────────────────────────────────────────────────────────
+
+def is_live_page(page: dict) -> bool:
+    return not page.get("in_trash", False) and not page.get("archived", False)
+
+
+def query_db(
+    db_id: str,
+    sort_by_date: bool = False,
+    label: str = "",
+    limit: int | None = None,
+) -> list[dict]:
+    url = f"https://api.notion.com/v1/databases/{db_id}/query"
+    pages, has_more, cursor = [], True, None
+    while has_more:
+        body: dict = {}
+        if sort_by_date:
+            body["sorts"] = [{"property": "날짜", "direction": "descending"}]
+        if limit is not None:
+            remaining = limit - len(pages)
+            if remaining <= 0:
+                break
+            body["page_size"] = min(100, remaining)
+        else:
+            body["page_size"] = 100
+        if cursor:
+            body["start_cursor"] = cursor
+        resp = requests.post(url, headers=HEADERS, json=body, timeout=30)
+        if not resp.ok:
+            print(f"  API 오류 {resp.status_code}: {resp.text}", file=sys.stderr)
+        resp.raise_for_status()
+        data = resp.json()
+        pages.extend(page for page in data["results"] if is_live_page(page))
+        has_more = data.get("has_more", False)
+        cursor = data.get("next_cursor")
+        if limit is not None and len(pages) >= limit:
+            return pages[:limit]
+        if label and has_more:
+            print(f"  {label}: {len(pages)}개 로드 중...", flush=True)
+    return pages
+
+
+def get_blocks(block_id: str) -> list[dict]:
+    url = f"https://api.notion.com/v1/blocks/{block_id}/children"
+    blocks, has_more, cursor = [], True, None
+    while has_more:
+        params = {"page_size": 100}
+        if cursor:
+            params["start_cursor"] = cursor
+        resp = requests.get(url, headers=HEADERS, params=params, timeout=30)
+        resp.raise_for_status()
+        data = resp.json()
+        blocks.extend(data["results"])
+        has_more = data.get("has_more", False)
+        cursor = data.get("next_cursor")
+    return blocks
+
+
+def sanitize_obsidian_markdown(content: str) -> str:
+    # Escape bracketed NamuWiki footnote links so Obsidian doesn't treat them
+    # as wikilinks like [[7]].
+    return NAMU_FOOTNOTE_LINK_RE.sub(
+        lambda match: f"[\\[{match.group(1)}\\]]({match.group(2)})",
+        content,
+    )
+
+
+# ── 블록 → 마크다운 ────────────────────────────────────────────────────────────
+
+def rich_text_to_md(rich_texts: list[dict]) -> str:
+    parts = []
+    for rt in rich_texts:
+        text = rt.get("plain_text", "")
+        ann = rt.get("annotations", {})
+        if ann.get("bold"):          text = f"**{text}**"
+        if ann.get("italic"):        text = f"*{text}*"
+        if ann.get("strikethrough"): text = f"~~{text}~~"
+        if ann.get("code"):          text = f"`{text}`"
+        if rt.get("href"):           text = f"[{text}]({rt['href']})"
+        parts.append(text)
+    return "".join(parts)
+
+
+def block_to_md(block: dict, depth: int = 0) -> str:
+    btype = block.get("type", "")
+    indent = "  " * depth
+    data = block.get(btype, {})
+
+    if btype == "paragraph":
+        text = rich_text_to_md(data.get("rich_text", []))
+        return f"{indent}{text}\n" if text.strip() else "\n"
+    if btype in ("heading_1", "heading_2", "heading_3"):
+        level = int(btype[-1])
+        return f"\n{'#' * level} {rich_text_to_md(data.get('rich_text', []))}\n\n"
+    if btype == "bulleted_list_item":
+        return f"{indent}- {rich_text_to_md(data.get('rich_text', []))}\n"
+    if btype == "numbered_list_item":
+        return f"{indent}1. {rich_text_to_md(data.get('rich_text', []))}\n"
+    if btype == "to_do":
+        checked = "x" if data.get("checked") else " "
+        return f"{indent}- [{checked}] {rich_text_to_md(data.get('rich_text', []))}\n"
+    if btype == "quote":
+        return f"{indent}> {rich_text_to_md(data.get('rich_text', []))}\n"
+    if btype == "callout":
+        icon = data.get("icon", {})
+        emoji = icon.get("emoji", "💡") if icon.get("type") == "emoji" else "💡"
+        return f"{indent}> {emoji} {rich_text_to_md(data.get('rich_text', []))}\n"
+    if btype == "code":
+        lang = data.get("language", "")
+        return f"```{lang}\n{rich_text_to_md(data.get('rich_text', []))}\n```\n"
+    if btype == "divider":
+        return "---\n"
+    if btype == "image":
+        url = data.get("external", {}).get("url") or data.get("file", {}).get("url", "")
+        caption = rich_text_to_md(data.get("caption", []))
+        return f"![{caption}]({url})\n"
+    if btype == "toggle":
+        text = rich_text_to_md(data.get("rich_text", []))
+        return f"{indent}<details><summary>{text}</summary>\n"
+    return ""
+
+
+def blocks_to_markdown(blocks: list[dict], depth: int = 0) -> str:
+    lines = []
+    for block in blocks:
+        md = block_to_md(block, depth)
+        if md:
+            lines.append(md)
+        if block.get("has_children"):
+            try:
+                children = get_blocks(block["id"])
+                child_md = blocks_to_markdown(children, depth + 1)
+                if child_md:
+                    lines.append(child_md)
+                    if block.get("type") == "toggle":
+                        lines.append("</details>\n")
+            except Exception as e:
+                lines.append(f"> ⚠️ 하위 블록 로드 실패: {e}\n")
+    return "".join(lines)
+
+
+# ── 유틸 ──────────────────────────────────────────────────────────────────────
+
+def to_slug(title: str, max_len: int = 60) -> str:
+    slug = re.sub(r'[^\w\sㄱ-ㅎㅏ-ㅣ가-힣-]', "", title)
+    slug = re.sub(r'[\s_]+', "-", slug)
+    slug = re.sub(r'-+', "-", slug)
+    return slug.strip("-")[:max_len].rstrip("-") or "untitled"
+
+
+def safe_filename(stem: str) -> str:
+    invalid_chars = '<>:"/\\|?*'
+    cleaned = stem.translate(str.maketrans({char: "-" for char in invalid_chars}))
+    cleaned = cleaned.rstrip(". ").strip()
+    return cleaned or "untitled"
+
+
+def build_filename(title: str, date: str = "") -> str:
+    stem = f"{date}_{to_slug(title)}" if date else to_slug(title)
+    return f"{safe_filename(stem)}.md"
+
+
+def get_title(page: dict) -> str:
+    for key in ["제목", "이름"]:
+        prop = page["properties"].get(key, {})
+        if prop.get("title"):
+            return rich_text_to_md(prop["title"])
+    return "(제목 없음)"
+
+
+def get_status(props: dict, key: str = "상태") -> str:
+    return ((props.get(key) or {}).get("status") or {}).get("name", "")
+
+
+def get_select(props: dict, key: str) -> str:
+    return ((props.get(key) or {}).get("select") or {}).get("name", "")
+
+
+def get_date(props: dict, key: str) -> str:
+    val = ((props.get(key) or {}).get("date") or {}).get("start", "")
+    return val[:10] if val else ""
+
+
+def fmt_list(links: list[str]) -> str:
+    return "\n".join(f"- {l}" for l in links) if links else "_없음_"
+
+
+def append_log(lines: list[str]):
+    with LOG_FILE.open("a", encoding="utf-8") as f:
+        f.writelines(lines)
+
+
+def make_state_section(pages: dict | None = None, known_paths: list[str] | None = None) -> dict:
+    return {
+        "pages": pages or {},
+        "known_paths": known_paths or [],
+    }
+
+
+def empty_state() -> dict:
+    return {
+        "last_run": None,
+        "managed": {section: make_state_section() for section in MANAGED_SECTIONS},
+    }
+
+
+def load_state() -> dict:
+    state = empty_state()
+    if not STATE_FILE.exists():
+        return state
+
+    try:
+        raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return state
+
+    state["last_run"] = raw.get("last_run")
+    managed = raw.get("managed", {})
+    for section in MANAGED_SECTIONS:
+        section_raw = managed.get(section, {})
+        state["managed"][section] = make_state_section(
+            pages=section_raw.get("pages", {}),
+            known_paths=section_raw.get("known_paths", []),
+        )
+    return state
+
+
+def save_state(state: dict):
+    STATE_FILE.write_text(
+        json.dumps(state, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def is_within_mirror(path: Path) -> bool:
+    mirror_root = MIRROR.resolve(strict=False)
+    resolved = path.resolve(strict=False)
+    return resolved == mirror_root or mirror_root in resolved.parents
+
+
+def delete_managed_file(rel_path: str) -> bool:
+    target = MIRROR / Path(rel_path)
+    if not is_within_mirror(target):
+        return False
+    if target.exists() and target.is_file():
+        target.unlink()
+        return True
+    return False
+
+
+def build_output_relpath(section: str, page: dict) -> str:
+    title = get_title(page)
+    date = get_date(page["properties"], "날짜") if section in {"diary", "tasks"} else ""
+    return f"{section}/{build_filename(title, date)}"
+
+
+def build_managed_pages(section: str, pages: list[dict]) -> dict[str, str]:
+    return {
+        page["id"]: build_output_relpath(section, page)
+        for page in pages
+    }
+
+
+def is_managed_markdown_file(path: Path) -> bool:
+    if not path.is_file() or path.suffix.lower() != ".md":
+        return False
+    try:
+        head = path.read_text(encoding="utf-8")[:2000]
+    except Exception:
+        return False
+    return bool(re.search(r"(^|\n)(source|notion_url): https://(www\.)?notion\.so/", head))
+
+
+def discover_local_managed_paths(section: str) -> list[str]:
+    section_dir = MIRROR / section
+    if not section_dir.exists():
+        return []
+    return sorted(
+        file.relative_to(MIRROR).as_posix()
+        for file in section_dir.glob("*.md")
+        if is_managed_markdown_file(file)
+    )
+
+
+def sync_state_section(
+    section: str,
+    prev_section: dict,
+    current_pages: dict[str, str],
+    prune: bool,
+) -> tuple[dict, list[str]]:
+    prev_known = set(prev_section.get("known_paths", []))
+    if not prev_known and not prev_section.get("pages"):
+        prev_known = set(discover_local_managed_paths(section))
+    current_paths = set(current_pages.values())
+    known_paths = prev_known | current_paths
+    deleted_paths: list[str] = []
+
+    if prune:
+        stale_paths = sorted(known_paths - current_paths)
+        for rel_path in stale_paths:
+            if delete_managed_file(rel_path):
+                deleted_paths.append(rel_path)
+        known_paths = current_paths
+
+    next_section = make_state_section(
+        pages=current_pages,
+        known_paths=sorted(known_paths),
+    )
+    return next_section, deleted_paths
+
+
+# ── diary ─────────────────────────────────────────────────────────────────────
+
+def page_to_mirror(page: dict) -> tuple[str, str]:
+    props = page["properties"]
+    title_rt = props.get("제목", {}).get("title", [])
+    title = rich_text_to_md(title_rt) if title_rt else "(제목 없음)"
+    date = get_date(props, "날짜")
+    highlight_rt = props.get("오늘의 하이라이트", {}).get("rich_text", [])
+    highlight = rich_text_to_md(highlight_rt) if highlight_rt else ""
+    favorite = props.get("즐겨찾기", {}).get("checkbox", False)
+    notion_url = page["url"]
+    body = blocks_to_markdown(get_blocks(page["id"])).strip()
+    filename = build_filename(title, date)
+    highlight_line = f'highlight: "{highlight}"' if highlight else 'highlight: ""'
+    highlight_body = f"\n**하이라이트:** {highlight}\n" if highlight else ""
+    content = f"""---
+title: "{title}"
+date: {date}
+source: {notion_url}
+{highlight_line}
+favorite: {str(favorite).lower()}
+tags: [일기]
+---
+
+# {title}
+
+**날짜:** {date}{highlight_body}
+
+{body}
+"""
+    return filename, content
+
+
+def fetch_diary(overwrite: bool, limit: int | None = None) -> tuple[list[dict], dict]:
+    DIARY_DIR.mkdir(parents=True, exist_ok=True)
+    print("일기 조회 중..." + (f" [최대 {limit}개]" if limit else ""))
+    pages = query_db(NOTION_DIARY_DB_ID, sort_by_date=True, limit=limit)
+    print(f"  {len(pages)}개 항목 발견")
+
+    counts = {"written": 0, "skipped": 0, "errors": 0}
+    for page in pages:
+        props = page["properties"]
+        title_rt = props.get("제목", {}).get("title", [])
+        title = rich_text_to_md(title_rt) if title_rt else "(제목 없음)"
+        date = get_date(props, "날짜")
+        filename = build_filename(title, date)
+
+        if not overwrite and (DIARY_DIR / filename).exists():
+            counts["skipped"] += 1
+            continue
+
+        print(f"  → {filename}")
+        try:
+            filename, content = page_to_mirror(page)
+            content = sanitize_obsidian_markdown(content)
+            (DIARY_DIR / filename).write_text(content, encoding="utf-8")
+            counts["written"] += 1
+        except Exception as e:
+            counts["errors"] += 1
+            print(f"    오류: {e}", file=sys.stderr)
+
+    if counts["skipped"]:
+        print(f"  {counts['skipped']}개 스킵 (이미 존재)")
+
+    return pages, counts
+
+
+# ── PARA ──────────────────────────────────────────────────────────────────────
+
+def build_lookup(all_pages: dict) -> dict:
+    lookup = {}
+    for db_key, pages in all_pages.items():
+        for page in pages:
+            title = get_title(page)
+            lookup[page["id"]] = {"title": title, "slug": to_slug(title), "db_key": db_key}
+    return lookup
+
+
+def resolve_relations(relation_list: list[dict], lookup: dict) -> list[str]:
+    links = []
+    for r in relation_list:
+        info = lookup.get(r.get("id", ""))
+        if info:
+            links.append(f"[[{info['db_key']}/{info['slug']}|{info['title']}]]")
+    return links
+
+
+def area_to_mirror(page: dict, lookup: dict) -> tuple[str, str]:
+    props = page["properties"]
+    title = get_title(page)
+    status = get_status(props)
+    goals    = resolve_relations((props.get("목표") or {}).get("relation", []), lookup)
+    projects = resolve_relations((props.get("프로젝트") or {}).get("relation", []), lookup)
+    notes    = resolve_relations((props.get("노트") or {}).get("relation", []), lookup)
+    content = f"""---
+title: "{title}"
+type: area
+status: {status}
+notion_url: {page["url"]}
+---
+
+# {title}
+
+**상태:** {status}
+
+## 목표
+
+{fmt_list(goals)}
+
+## 프로젝트
+
+{fmt_list(projects)}
+
+## 노트
+
+{fmt_list(notes)}
+"""
+    return build_filename(title), content
+
+
+def goal_to_mirror(page: dict, lookup: dict) -> tuple[str, str]:
+    props = page["properties"]
+    title   = get_title(page)
+    status  = get_status(props)
+    year    = get_select(props, "연간 목표")
+    quarter = get_select(props, "분기 목표")
+    start   = get_date(props, "시작일")
+    end     = get_date(props, "종료일")
+    areas    = resolve_relations((props.get("영역 · 자원") or {}).get("relation", []), lookup)
+    projects = resolve_relations((props.get("프로젝트") or {}).get("relation", []), lookup)
+    content = f"""---
+title: "{title}"
+type: goal
+status: {status}
+year: {year}
+quarter: {quarter}
+start: {start}
+end: {end}
+notion_url: {page["url"]}
+---
+
+# {title}
+
+| | |
+|---|---|
+| 상태 | {status} |
+| 기간 | {year} {quarter} |
+| 시작 | {start} |
+| 종료 | {end} |
+
+## 영역·자원
+
+{fmt_list(areas)}
+
+## 프로젝트
+
+{fmt_list(projects)}
+"""
+    return build_filename(title), content
+
+
+def project_to_mirror(page: dict, lookup: dict) -> tuple[str, str]:
+    props = page["properties"]
+    title  = get_title(page)
+    status = get_status(props)
+    start  = get_date(props, "시작일")
+    end    = get_date(props, "종료일")
+    areas  = resolve_relations((props.get("영역 · 자원") or {}).get("relation", []), lookup)
+    goals  = resolve_relations((props.get("목표") or {}).get("relation", []), lookup)
+    tasks  = resolve_relations((props.get("할 일") or {}).get("relation", []), lookup)
+    notes  = resolve_relations((props.get("노트") or {}).get("relation", []), lookup)
+    try:
+        body = blocks_to_markdown(get_blocks(page["id"])).strip()
+    except Exception:
+        body = ""
+    content = f"""---
+title: "{title}"
+type: project
+status: {status}
+start: {start}
+end: {end}
+notion_url: {page["url"]}
+---
+
+# {title}
+
+| | |
+|---|---|
+| 상태 | {status} |
+| 시작 | {start} |
+| 종료 | {end} |
+
+## 영역·자원
+
+{fmt_list(areas)}
+
+## 목표
+
+{fmt_list(goals)}
+
+## 할일
+
+{fmt_list(tasks)}
+
+## 노트
+
+{fmt_list(notes)}
+"""
+    if body:
+        content += f"\n## 메모\n\n{body}\n"
+    return build_filename(title), content
+
+
+def task_to_mirror(page: dict, lookup: dict) -> tuple[str, str]:
+    props = page["properties"]
+    title    = get_title(page)
+    done     = (props.get("완료") or {}).get("checkbox", False)
+    date     = get_date(props, "날짜")
+    clarify  = get_select(props, "명료화")
+    contexts = [o["name"] for o in (props.get("다음 행동 상황") or {}).get("multi_select", [])]
+    projects = resolve_relations((props.get("프로젝트") or {}).get("relation", []), lookup)
+    notes    = resolve_relations((props.get("노트") or {}).get("relation", []), lookup)
+    display_title = f"~~{title}~~" if done else title
+    filename = build_filename(title, date)
+    content = f"""---
+title: "{title}"
+type: task
+done: {str(done).lower()}
+date: {date}
+clarify: {clarify}
+contexts: {json.dumps(contexts, ensure_ascii=False)}
+notion_url: {page["url"]}
+---
+
+# {display_title}
+
+| | |
+|---|---|
+| 완료 | {"✅" if done else "⬜"} |
+| 날짜 | {date} |
+| 명료화 | {clarify} |
+| 상황 | {", ".join(contexts)} |
+
+## 프로젝트
+
+{fmt_list(projects)}
+
+## 연결된 노트
+
+{fmt_list(notes)}
+"""
+    return filename, content
+
+
+def note_to_mirror(page: dict, lookup: dict) -> tuple[str, str]:
+    props = page["properties"]
+    title       = get_title(page)
+    note_status = get_status(props, "노트 상태")
+    category    = get_select(props, "분류")
+    created     = (props.get("생성 일시") or {}).get("created_time", "")[:10]
+    areas         = resolve_relations((props.get("영역 · 자원") or {}).get("relation", []), lookup)
+    projects      = resolve_relations((props.get("프로젝트") or {}).get("relation", []), lookup)
+    related_notes = resolve_relations((props.get("연결된 노트") or {}).get("relation", []), lookup)
+    try:
+        body = blocks_to_markdown(get_blocks(page["id"])).strip()
+    except Exception:
+        body = ""
+    content = f"""---
+title: "{title}"
+type: note
+note_status: {note_status}
+category: {category}
+created: {created}
+notion_url: {page["url"]}
+---
+
+# {title}
+
+**상태:** {note_status} | **분류:** {category} | **생성:** {created}
+
+## 영역·자원
+
+{fmt_list(areas)}
+
+## 프로젝트
+
+{fmt_list(projects)}
+
+## 연결된 노트
+
+{fmt_list(related_notes)}
+"""
+    if body:
+        content += f"\n## 내용\n\n{body}\n"
+    return build_filename(title), content
+
+
+def fetch_para(overwrite: bool, limit: int | None = None):
+    for db_key in PARA_DATABASES:
+        (MIRROR / db_key).mkdir(parents=True, exist_ok=True)
+
+    print("PARA 조회 중..." + (f" [DB별 최대 {limit}개]" if limit else ""))
+    all_pages = {}
+    for db_key, db_info in PARA_DATABASES.items():
+        print(f"  {db_info['label']}...", end=" ", flush=True)
+        pages = query_db(db_info["id"], label=db_info["label"], limit=limit)
+        all_pages[db_key] = pages
+        print(f"총 {len(pages)}개")
+
+    lookup = build_lookup(all_pages)
+
+    converters = {
+        "areas":    lambda p: area_to_mirror(p, lookup),
+        "goals":    lambda p: goal_to_mirror(p, lookup),
+        "projects": lambda p: project_to_mirror(p, lookup),
+        "tasks":    lambda p: task_to_mirror(p, lookup),
+        "notes":    lambda p: note_to_mirror(p, lookup),
+    }
+
+    counts = {"written": 0, "skipped": 0, "errors": 0}
+    for db_key, db_info in PARA_DATABASES.items():
+        pages = all_pages[db_key]
+        total = len(pages)
+        print(f"{db_info['label']} 저장 중... ({total}개)", flush=True)
+        for i, page in enumerate(pages, 1):
+            try:
+                filename, content = converters[db_key](page)
+                content = sanitize_obsidian_markdown(content)
+                out_path = MIRROR / db_key / filename
+                if not overwrite and out_path.exists():
+                    counts["skipped"] += 1
+                else:
+                    out_path.write_text(content, encoding="utf-8")
+                    counts["written"] += 1
+            except Exception as e:
+                counts["errors"] += 1
+                print(f"    오류 ({db_key}/{get_title(page)}): {e}", file=sys.stderr)
+            if i % 100 == 0 or i == total:
+                print(f"  {i}/{total}", flush=True)
+
+    return all_pages, counts
+
+
+# ── main ──────────────────────────────────────────────────────────────────────
+
+def main():
+    parser = argparse.ArgumentParser(description="Notion → Obsidian mirror 복사")
+    parser.add_argument("--all", action="store_true", help="전체 덮어쓰기")
+    parser.add_argument("--test", action="store_true", help="DB별 10개만 처리")
+    parser.add_argument("--prune", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+
+    overwrite = args.all or args.test
+    mode = "전체 덮어쓰기" if overwrite else "없는 것만 추가"
+    limit = 10 if args.test else None
+    prune = limit is None
+    if args.test:
+        mode += f" [DB별 {limit}개]"
+    else:
+        mode += " [삭제 자동 동기화]"
+    print(f"[{mode}]\n")
+    if VAULT != Path(RAW_VAULT).expanduser():
+        print(f"Vault 경로 보정: {RAW_VAULT} -> {VAULT}\n")
+    if args.prune:
+        print("--prune 는 이제 기본 동작입니다.\n")
+
+    # diary
+    diary_pages, diary_counts = fetch_diary(overwrite, limit=limit)
+
+    print()
+
+    # PARA
+    all_pages, para_counts = fetch_para(overwrite, limit=limit)
+
+    legacy_index = MIRROR / "index.md"
+    if legacy_index.exists():
+        legacy_index.unlink()
+
+    deleted_paths: list[str] = []
+    total_errors = diary_counts["errors"] + para_counts["errors"]
+    if limit is None:
+        state = load_state()
+        if total_errors == 0:
+            next_state = empty_state()
+            next_state["last_run"] = datetime.now().astimezone().isoformat()
+
+            current_managed = {
+                "diary": build_managed_pages("diary", diary_pages),
+                "areas": build_managed_pages("areas", all_pages["areas"]),
+                "goals": build_managed_pages("goals", all_pages["goals"]),
+                "projects": build_managed_pages("projects", all_pages["projects"]),
+                "tasks": build_managed_pages("tasks", all_pages["tasks"]),
+                "notes": build_managed_pages("notes", all_pages["notes"]),
+            }
+
+            for section in MANAGED_SECTIONS:
+                next_section, deleted = sync_state_section(
+                    section,
+                    state["managed"].get(section, make_state_section()),
+                    current_managed[section],
+                    prune=prune,
+                )
+                next_state["managed"][section] = next_section
+                deleted_paths.extend(deleted)
+
+            save_state(next_state)
+        else:
+            print("\n오류가 있어 .state.json 갱신과 삭제 동기화를 건너뜁니다.", file=sys.stderr)
+
+    # 로그
+    today = datetime.now().strftime("%Y-%m-%d")
+    log_lines = [f"\n## [{today}] fetch | {mode}\n"]
+    log_lines.append(f"- 일기: {diary_counts['written']}개 처리\n")
+    for db_key, db_info in PARA_DATABASES.items():
+        log_lines.append(f"- {db_info['label']}: {len(all_pages[db_key])}개\n")
+    if deleted_paths:
+        log_lines.append(f"- 삭제 동기화: {len(deleted_paths)}개 삭제\n")
+    append_log(log_lines)
+
+    print(f"\n완료")
+    print(
+        f"  일기: {diary_counts['written']}개 처리, "
+        f"{diary_counts['skipped']}개 스킵, "
+        f"{diary_counts['errors']}개 오류"
+    )
+    print(
+        f"  PARA: {para_counts['written']}개 처리, "
+        f"{para_counts['skipped']}개 스킵, "
+        f"{para_counts['errors']}개 오류"
+    )
+    if prune:
+        print(f"  삭제 동기화: {len(deleted_paths)}개 삭제")
+
+
+if __name__ == "__main__":
+    main()
