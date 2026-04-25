@@ -166,34 +166,13 @@ def query_db(
     label: str = "",
     limit: int | None = None,
 ) -> list[dict]:
-    url = f"https://api.notion.com/v1/databases/{db_id}/query"
-    pages, has_more, cursor = [], True, None
-    while has_more:
-        body: dict = {}
-        if sort_by_date:
-            body["sorts"] = [{"property": "날짜", "direction": "descending"}]
-        if limit is not None:
-            remaining = limit - len(pages)
-            if remaining <= 0:
-                break
-            body["page_size"] = min(100, remaining)
-        else:
-            body["page_size"] = 100
-        if cursor:
-            body["start_cursor"] = cursor
-        resp = requests.post(url, headers=HEADERS, json=body, timeout=30)
-        if not resp.ok:
-            print(f"  API 오류 {resp.status_code}: {resp.text}", file=sys.stderr)
-        resp.raise_for_status()
-        data = resp.json()
-        pages.extend(page for page in data["results"] if is_live_page(page))
-        has_more = data.get("has_more", False)
-        cursor = data.get("next_cursor")
-        if limit is not None and len(pages) >= limit:
-            return pages[:limit]
-        if label and has_more:
-            print(f"  {label}: {len(pages)}개 로드 중...", flush=True)
-    return pages
+    sorts = [{"property": "날짜", "direction": "descending"}] if sort_by_date else None
+    return query_db_filtered(
+        db_id,
+        sorts=sorts,
+        label=label,
+        limit=limit,
+    )
 
 
 def query_db_filtered(
@@ -363,11 +342,6 @@ def build_local_link_index() -> dict:
     }
 
 
-def build_future_mirror_target(section: str, page: dict) -> str:
-    rel_path = Path("mirror") / build_output_relpath(section, page)
-    return rel_path.with_suffix("").as_posix()
-
-
 def build_future_link_index(managed_pages: dict[str, StatePageMap]) -> dict[str, str]:
     future_by_page_id: dict[str, str] = {}
     for pages in managed_pages.values():
@@ -405,18 +379,6 @@ def resolve_obsidian_page_link(
 
     alias = text or page_id
     return f"[[{target}|{alias}]]"
-
-
-def resolve_obsidian_href(
-    text: str,
-    href: str,
-    link_context: dict | None = None,
-) -> str | None:
-    if not href or link_context is None:
-        return None
-
-    page_id = extract_notion_page_id(href)
-    return resolve_obsidian_page_link(text, page_id or "", link_context)
 
 
 def extract_rich_text_reference_id(rt: dict) -> str | None:
@@ -770,6 +732,14 @@ def get_section_cursor(section_state: dict) -> str | None:
     return to_iso_z(parsed - timedelta(seconds=SYNC_OVERLAP_SECONDS))
 
 
+def collect_retired_page_ids(pages: list[dict]) -> list[str]:
+    return [
+        normalize_notion_page_id(page.get("id", "")) or page.get("id", "")
+        for page in pages
+        if not is_live_page(page)
+    ]
+
+
 def merge_managed_pages(
     prev_pages: StatePageMap,
     changed_pages: StatePageMap,
@@ -837,7 +807,7 @@ def sync_state_section(
 
 # ── diary ─────────────────────────────────────────────────────────────────────
 
-def page_to_mirror(
+def diary_to_mirror(
     page: dict,
     lookup: RelationLookup | None = None,
     link_context: dict | None = None,
@@ -877,13 +847,6 @@ tags: [일기]
     return filename, content
 
 
-def query_diary_pages(limit: int | None = None) -> list[dict]:
-    print("일기 조회 중..." + (f" [최대 {limit}개]" if limit else ""))
-    pages = query_db(NOTION_DIARY_DB_ID, sort_by_date=True, limit=limit)
-    print(f"  {len(pages)}개 항목 발견")
-    return pages
-
-
 def query_section_pages(
     section: str,
     db_id: str,
@@ -893,27 +856,25 @@ def query_section_pages(
     sort_by_date: bool = False,
 ) -> tuple[list[dict], list[str], StatePageMap]:
     cursor = get_section_cursor(section_state) if options.incremental else None
-    sync_filter = None
-    sorts = None
-    live_only = True
-
+    sorts = [{"property": "날짜", "direction": "descending"}] if sort_by_date else None
     if cursor:
-        sync_filter = build_incremental_filter(cursor, options.sync_started_at)
-        live_only = False
-    pages = query_db_filtered(
-        db_id,
-        filter_obj=sync_filter,
-        sorts=sorts,
-        label=label,
-        limit=options.limit,
-        live_only=live_only,
-    )
+        pages = query_db_filtered(
+            db_id,
+            filter_obj=build_incremental_filter(cursor, options.sync_started_at),
+            sorts=sorts,
+            label=label,
+            limit=options.limit,
+            live_only=False,
+        )
+    else:
+        pages = query_db(
+            db_id,
+            sort_by_date=sort_by_date,
+            label=label,
+            limit=options.limit,
+        )
     live_pages = [page for page in pages if is_live_page(page)]
-    retired_page_ids = [
-        normalize_notion_page_id(page.get("id", "")) or page.get("id", "")
-        for page in pages
-        if not is_live_page(page)
-    ]
+    retired_page_ids = collect_retired_page_ids(pages)
     changed_pages = build_managed_pages(section, live_pages)
     return live_pages, retired_page_ids, changed_pages
 
@@ -956,7 +917,7 @@ def fetch_diary(
 
         print(f"  → {filename}")
         try:
-            filename, content = page_to_mirror(
+            filename, content = diary_to_mirror(
                 page,
                 lookup=lookup,
                 link_context=link_context,
@@ -1270,17 +1231,6 @@ notion_url: {page["url"]}
     return build_filename(title), content
 
 
-def query_para_pages(limit: int | None = None) -> dict[str, list[dict]]:
-    print("참조 DB 조회 중..." + (f" [DB별 최대 {limit}개]" if limit else ""))
-    all_pages: dict[str, list[dict]] = {}
-    for db_key, db_info in PARA_DATABASES.items():
-        print(f"  {db_info['label']}...", end=" ", flush=True)
-        pages = query_db(db_info["id"], label=db_info["label"], limit=limit)
-        all_pages[db_key] = pages
-        print(f"총 {len(pages)}개")
-    return all_pages
-
-
 def query_para_snapshot(
     options: RunOptions,
     state: dict,
@@ -1361,24 +1311,6 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def build_run_options(args: argparse.Namespace) -> RunOptions:
-    overwrite = args.all or args.test
-    mode = "전체 덮어쓰기" if overwrite else "없는 것만 추가"
-    limit = 10 if args.test else None
-    prune = limit is None
-    if args.test:
-        mode += f" [DB별 {limit}개]"
-    else:
-        mode += " [삭제 자동 동기화]"
-    return RunOptions(
-        overwrite=overwrite,
-        mode=mode,
-        limit=limit,
-        prune=prune,
-        show_prune_notice=args.prune,
-    )
-
-
 def build_run_options_v2(args: argparse.Namespace) -> RunOptions:
     incremental = not args.all and not args.test
     overwrite = True
@@ -1410,66 +1342,6 @@ def print_run_header(options: RunOptions):
         print(f"Vault 적용 경로: {PATHS.vault}\n")
     if options.show_prune_notice:
         print("--prune 는 이제 기본 동작입니다.\n")
-
-
-def query_snapshot(options: RunOptions) -> MirrorSnapshot:
-    # diary / PARA query
-    diary_pages = query_diary_pages(limit=options.limit)
-
-    print()
-
-    all_pages = query_para_pages(limit=options.limit)
-    link_context = build_link_context(diary_pages, all_pages)
-
-    print()
-    return MirrorSnapshot(
-        diary_pages=diary_pages,
-        para_pages=all_pages,
-        link_context=link_context,
-    )
-
-
-def build_current_managed(snapshot: MirrorSnapshot) -> dict[str, dict[str, str]]:
-    managed_pages = {
-        "diary": build_managed_pages("diary", snapshot.diary_pages),
-    }
-    for db_key in PARA_DATABASES:
-        managed_pages[db_key] = build_managed_pages(db_key, snapshot.para_pages[db_key])
-    return managed_pages
-
-
-def sync_mirror_state(
-    snapshot: MirrorSnapshot,
-    options: RunOptions,
-    diary_counts: MirrorCounts,
-    para_counts: MirrorCounts,
-) -> list[str]:
-    deleted_paths: list[str] = []
-    total_errors = diary_counts["errors"] + para_counts["errors"]
-    if options.limit is not None:
-        return deleted_paths
-
-    state = load_state()
-    if total_errors != 0:
-        print("\n오류가 있어 .state.json 갱신과 삭제 동기화를 건너뜁니다.", file=sys.stderr)
-        return deleted_paths
-
-    next_state = empty_state()
-    next_state["last_run"] = datetime.now().astimezone().isoformat()
-    current_managed = build_current_managed(snapshot)
-
-    for section in MANAGED_SECTIONS:
-        next_section, deleted = sync_state_section(
-            section,
-            state["managed"].get(section, make_state_section()),
-            current_managed[section],
-            prune=options.prune,
-        )
-        next_state["managed"][section] = next_section
-        deleted_paths.extend(deleted)
-
-    save_state(next_state)
-    return deleted_paths
 
 
 def append_fetch_log(
@@ -1516,6 +1388,22 @@ def print_summary(
         print(f"  삭제 동기화: {len(deleted_paths)}개 삭제")
 
 
+def merge_snapshot_section(
+    section_state: dict,
+    changed_pages: StatePageMap,
+    retired_page_ids: list[str],
+    incremental: bool,
+) -> StatePageMap:
+    if not incremental or get_section_cursor(section_state) is None:
+        return changed_pages
+
+    return merge_managed_pages(
+        section_state.get("pages", {}),
+        changed_pages,
+        retired_page_ids,
+    )
+
+
 def query_snapshot_v2(options: RunOptions, state: dict) -> MirrorSnapshot:
     diary_pages, diary_retired, diary_changed = query_diary_snapshot(
         options,
@@ -1530,14 +1418,13 @@ def query_snapshot_v2(options: RunOptions, state: dict) -> MirrorSnapshot:
     managed_pages: dict[str, StatePageMap] = {}
     for section in MANAGED_SECTIONS:
         section_state = state["managed"].get(section, make_state_section())
-        prev_pages = section_state.get("pages", {})
         changed_pages = diary_changed if section == "diary" else para_changed.get(section, {})
-        retired_ids = retired_page_ids.get(section, [])
-        cursor = get_section_cursor(section_state) if options.incremental else None
-        if cursor:
-            managed_pages[section] = merge_managed_pages(prev_pages, changed_pages, retired_ids)
-        else:
-            managed_pages[section] = changed_pages
+        managed_pages[section] = merge_snapshot_section(
+            section_state,
+            changed_pages,
+            retired_page_ids.get(section, []),
+            options.incremental,
+        )
 
     link_context = build_link_context(managed_pages)
 
