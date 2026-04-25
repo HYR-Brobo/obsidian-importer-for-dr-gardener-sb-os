@@ -2,7 +2,6 @@
 
 ## 환경
 
-- venv: `$VENV/bin/python` (예: `~/.venv` 또는 `~/py_venv/.venv`)
 - 스크립트: `$PROJECT_ROOT/scripts/fetch.py`
 - 설정: 비추적 `$PROJECT_ROOT/.env.local` 또는 프로세스 환경 변수 (`.env.example` 참고)
 - Obsidian vault: `$OBSIDIAN_VAULT` (`.env.local` 또는 환경 변수에 설정)
