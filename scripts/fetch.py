@@ -478,7 +478,7 @@ def block_to_md(
     if btype == "quote":
         return f"{indent}> {rich_text_to_md(data.get('rich_text', []), link_context=link_context)}\n"
     if btype == "callout":
-        icon = data.get("icon", {})
+        icon = data.get("icon") or {}
         emoji = icon.get("emoji", "💡") if icon.get("type") == "emoji" else "💡"
         return f"{indent}> {emoji} {rich_text_to_md(data.get('rich_text', []), link_context=link_context)}\n"
     if btype == "code":
@@ -503,7 +503,14 @@ def blocks_to_markdown(
 ) -> str:
     lines = []
     for block in blocks:
-        md = block_to_md(block, depth, link_context=link_context)
+        try:
+            md = block_to_md(block, depth, link_context=link_context)
+        except Exception as e:
+            print(
+                f"  block render error ({block.get('type', 'unknown')}:{block.get('id', '')}): {e}",
+                file=sys.stderr,
+            )
+            md = ""
         if md:
             lines.append(md)
         if block.get("has_children"):
@@ -601,8 +608,12 @@ def render_page_body(
             get_blocks(page["id"]),
             link_context=link_context,
         ).strip()
-    except Exception:
+    except Exception as e:
         if suppress_errors:
+            print(
+                f"  page body render error ({page.get('id', '')}): {e}",
+                file=sys.stderr,
+            )
             return ""
         raise
 
