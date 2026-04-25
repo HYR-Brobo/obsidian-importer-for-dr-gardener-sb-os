@@ -11,10 +11,10 @@
 ## 스크립트 실행
 
 ```bash
-# 없는 것만 추가 (diary + PARA, 삭제도 자동 반영)
+# 없는 것만 추가 (diary + diarybooks + PARA, 삭제도 자동 반영)
 python scripts/fetch.py
 
-# 전체 덮어쓰기 (diary + PARA, 삭제도 자동 반영)
+# 전체 덮어쓰기 (diary + diarybooks + PARA, 삭제도 자동 반영)
 python scripts/fetch.py --all
 ```
 
@@ -26,6 +26,7 @@ second-os/mirror/
 ├── .state.json       # 마지막 실행 시각 + 미러 관리 파일 추적
 ├── diary/            # 일기 mirror 페이지
 │   └── YYYY-MM-DD_제목.md
+├── diarybooks/       # 일기장 mirror 페이지
 ├── areas/            # PARA — 영역·자원
 ├── goals/            # PARA — 목표
 ├── projects/         # PARA — 프로젝트
@@ -64,8 +65,11 @@ tags: [일기]
 
 - DB: 일기
 - ID: `NOTION_DIARY_DB_ID`
-- 주요 프로퍼티: 날짜, 제목, 오늘의 하이라이트, 기분, 즐겨찾기
+- 주요 프로퍼티: 날짜, 제목, 오늘의 하이라이트, 기분, 즐겨찾기, 일기장
 - 본문 섹션: Story / Feelings / Decisions / Insights / Actions
+- DB: 일기장
+- ID: `NOTION_DIARYBOOKS_DB_ID`
+- 주요 프로퍼티: 이름, 일기
 
 ## 운영 규칙
 

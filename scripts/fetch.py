@@ -3,8 +3,8 @@
 fetch.py — Notion → Obsidian mirror 복사
 
 사용법:
-  python fetch.py        # 없는 파일만 추가 (diary + PARA)
-  python fetch.py --all  # 전체 덮어쓰기 (diary + PARA)
+  python fetch.py        # 없는 파일만 추가 (diary + diarybooks + PARA)
+  python fetch.py --all  # 전체 덮어쓰기 (diary + diarybooks + PARA)
 """
 
 import os
@@ -89,6 +89,7 @@ def resolve_vault_path(raw_path: str) -> Path:
 
 NOTION_API_KEY = os.environ["NOTION_API_KEY"]
 NOTION_DIARY_DB_ID = os.environ["NOTION_DIARY_DB_ID"]
+NOTION_DIARYBOOKS_DB_ID = os.environ["NOTION_DIARYBOOKS_DB_ID"]
 RAW_VAULT = os.environ["OBSIDIAN_VAULT"]
 VAULT = resolve_vault_path(RAW_VAULT)
 PATHS = MirrorPaths(
@@ -110,6 +111,7 @@ HEADERS = {
 }
 
 PARA_DATABASES = {
+    "diarybooks": {"id": NOTION_DIARYBOOKS_DB_ID,             "label": "일기장"},
     "areas":    {"id": os.environ["NOTION_AREAS_DB_ID"],    "label": "영역·자원"},
     "goals":    {"id": os.environ["NOTION_GOALS_DB_ID"],    "label": "목표"},
     "projects": {"id": os.environ["NOTION_PROJECTS_DB_ID"], "label": "프로젝트"},
@@ -837,6 +839,7 @@ def sync_state_section(
 
 def page_to_mirror(
     page: dict,
+    lookup: RelationLookup | None = None,
     link_context: dict | None = None,
 ) -> tuple[str, str]:
     props = page["properties"]
@@ -846,6 +849,7 @@ def page_to_mirror(
     highlight_rt = props.get("오늘의 하이라이트", {}).get("rich_text", [])
     highlight = rich_text_to_md(highlight_rt) if highlight_rt else ""
     favorite = props.get("즐겨찾기", {}).get("checkbox", False)
+    diarybooks = resolve_page_relations(page, "일기장", lookup or {})
     notion_url = page["url"]
     body = render_page_body(page, link_context=link_context)
     filename = build_filename(title, date)
@@ -863,6 +867,10 @@ tags: [일기]
 # {title}
 
 **날짜:** {date}{highlight_body}
+
+## 일기장
+
+{fmt_list(diarybooks)}
 
 {body}
 """
@@ -930,6 +938,7 @@ def query_diary_snapshot(
 def fetch_diary(
     pages: list[dict],
     overwrite: bool,
+    lookup: RelationLookup | None = None,
     link_context: dict | None = None,
 ) -> dict:
     DIARY_DIR.mkdir(parents=True, exist_ok=True)
@@ -947,7 +956,11 @@ def fetch_diary(
 
         print(f"  → {filename}")
         try:
-            filename, content = page_to_mirror(page, link_context=link_context)
+            filename, content = page_to_mirror(
+                page,
+                lookup=lookup,
+                link_context=link_context,
+            )
             write_mirror_file(DIARY_DIR / filename, content, overwrite, counts)
         except Exception as e:
             counts["errors"] += 1
@@ -968,7 +981,7 @@ def build_lookup(managed_pages: dict[str, StatePageMap]) -> RelationLookup:
             path = entry.get("path", "")
             if not path:
                 continue
-            target = (Path(path)).with_suffix("").as_posix()
+            target = (Path("mirror") / Path(path)).with_suffix("").as_posix()
             lookup[page_id] = {"title": entry.get("title", ""), "target": target}
     return lookup
 
@@ -979,7 +992,8 @@ def resolve_relations(
 ) -> list[str]:
     links = []
     for r in relation_list:
-        info = lookup.get(r.get("id", ""))
+        relation_id = normalize_notion_page_id(r.get("id", "")) or r.get("id", "")
+        info = lookup.get(relation_id)
         if info:
             links.append(f"[[{info['target']}|{info['title']}]]")
     return links
@@ -1042,6 +1056,28 @@ notion_url: {page["url"]}
 ## 노트
 
 {fmt_list(notes)}
+"""
+    return build_filename(title), content
+
+
+def diarybook_to_mirror(page: dict, lookup: dict) -> tuple[str, str]:
+    title = get_title(page)
+    diaries = resolve_page_relations(page, "일기", lookup)
+    diary_count = len(get_page_relations(page, "일기"))
+    content = f"""---
+title: "{title}"
+type: diarybook
+diary_count: {diary_count}
+notion_url: {page["url"]}
+---
+
+# {title}
+
+**일기 개수:** {diary_count}
+
+## 일기
+
+{fmt_list(diaries)}
 """
     return build_filename(title), content
 
@@ -1235,7 +1271,7 @@ notion_url: {page["url"]}
 
 
 def query_para_pages(limit: int | None = None) -> dict[str, list[dict]]:
-    print("PARA 조회 중..." + (f" [DB별 최대 {limit}개]" if limit else ""))
+    print("참조 DB 조회 중..." + (f" [DB별 최대 {limit}개]" if limit else ""))
     all_pages: dict[str, list[dict]] = {}
     for db_key, db_info in PARA_DATABASES.items():
         print(f"  {db_info['label']}...", end=" ", flush=True)
@@ -1249,7 +1285,7 @@ def query_para_snapshot(
     options: RunOptions,
     state: dict,
 ) -> tuple[dict[str, list[dict]], dict[str, list[str]], dict[str, StatePageMap]]:
-    print("PARA 조회 중.." + (f" [DB별 최대 {options.limit}개]" if options.limit else ""))
+    print("참조 DB 조회 중.." + (f" [DB별 최대 {options.limit}개]" if options.limit else ""))
     all_pages: dict[str, list[dict]] = {}
     retired_page_ids: dict[str, list[str]] = {}
     changed_pages: dict[str, StatePageMap] = {}
@@ -1308,6 +1344,7 @@ def build_para_renderers(
     link_context: dict | None = None,
 ) -> dict[str, PageRenderer]:
     return {
+        "diarybooks": lambda p: diarybook_to_mirror(p, lookup),
         "areas":    lambda p: area_to_mirror(p, lookup),
         "goals":    lambda p: goal_to_mirror(p, lookup),
         "projects": lambda p: project_to_mirror(p, lookup, link_context=link_context),
@@ -1393,14 +1430,12 @@ def query_snapshot(options: RunOptions) -> MirrorSnapshot:
 
 
 def build_current_managed(snapshot: MirrorSnapshot) -> dict[str, dict[str, str]]:
-    return {
+    managed_pages = {
         "diary": build_managed_pages("diary", snapshot.diary_pages),
-        "areas": build_managed_pages("areas", snapshot.para_pages["areas"]),
-        "goals": build_managed_pages("goals", snapshot.para_pages["goals"]),
-        "projects": build_managed_pages("projects", snapshot.para_pages["projects"]),
-        "tasks": build_managed_pages("tasks", snapshot.para_pages["tasks"]),
-        "notes": build_managed_pages("notes", snapshot.para_pages["notes"]),
     }
+    for db_key in PARA_DATABASES:
+        managed_pages[db_key] = build_managed_pages(db_key, snapshot.para_pages[db_key])
+    return managed_pages
 
 
 def sync_mirror_state(
@@ -1473,7 +1508,7 @@ def print_summary(
         f"{diary_counts['errors']}개 오류"
     )
     print(
-        f"  PARA: {para_counts['written']}개 처리, "
+        f"  참조 DB: {para_counts['written']}개 처리, "
         f"{para_counts['skipped']}개 스킵, "
         f"{para_counts['errors']}개 오류"
     )
@@ -1556,11 +1591,13 @@ def sync_mirror_state_v2(
 def run_fetch(options: RunOptions):
     state = load_state()
     snapshot = query_snapshot_v2(options, state)
+    relation_lookup = build_lookup(snapshot.managed_pages)
 
     # write mirror files
     diary_counts = fetch_diary(
         snapshot.diary_pages,
         options.overwrite,
+        lookup=relation_lookup,
         link_context=snapshot.link_context,
     )
 
