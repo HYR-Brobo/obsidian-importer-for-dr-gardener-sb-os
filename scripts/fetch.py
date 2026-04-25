@@ -14,6 +14,7 @@ import re
 import argparse
 from datetime import datetime
 from pathlib import Path, PurePosixPath
+from urllib.parse import quote
 
 import requests
 from dotenv import load_dotenv
@@ -83,6 +84,7 @@ FRONTMATTER_NOTION_URL_RE = re.compile(
 )
 NOTION_URL_MARKER = "notion.so/"
 NOTION_PAGE_ID_RE = re.compile(r"([0-9a-fA-F]{32})")
+RELATION_PROPERTY_CACHE: dict[tuple[str, str], list[dict]] = {}
 
 
 # ── Notion API ────────────────────────────────────────────────────────────────
@@ -141,6 +143,42 @@ def get_blocks(block_id: str) -> list[dict]:
         has_more = data.get("has_more", False)
         cursor = data.get("next_cursor")
     return blocks
+
+
+def get_relation_property_items(page_id: str, property_id: str) -> list[dict]:
+    cache_key = (page_id, property_id)
+    cached = RELATION_PROPERTY_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    url = f"https://api.notion.com/v1/pages/{page_id}/properties/{quote(property_id, safe='%')}"
+    relations: list[dict] = []
+    has_more = True
+    cursor = None
+
+    while has_more:
+        params = {"page_size": 100}
+        if cursor:
+            params["start_cursor"] = cursor
+        resp = requests.get(url, headers=HEADERS, params=params, timeout=30)
+        if not resp.ok:
+            print(f"  relation API 오류 {resp.status_code}: {resp.text}", file=sys.stderr)
+        resp.raise_for_status()
+        data = resp.json()
+
+        if data.get("object") != "list":
+            break
+
+        for item in data.get("results", []):
+            relation = item.get("relation")
+            if relation and relation.get("id"):
+                relations.append({"id": relation["id"]})
+
+        has_more = data.get("has_more", False)
+        cursor = data.get("next_cursor")
+
+    RELATION_PROPERTY_CACHE[cache_key] = relations
+    return relations
 
 
 def sanitize_obsidian_markdown(content: str) -> str:
@@ -655,13 +693,37 @@ def resolve_relations(relation_list: list[dict], lookup: dict) -> list[str]:
     return links
 
 
+def get_page_relations(page: dict, prop_name: str) -> list[dict]:
+    prop = (page.get("properties") or {}).get(prop_name) or {}
+    relation_list = prop.get("relation", [])
+
+    if prop.get("type") != "relation" or not prop.get("has_more"):
+        return relation_list
+
+    page_id = page.get("id", "")
+    property_id = prop.get("id", "")
+    if not page_id or not property_id:
+        return relation_list
+
+    try:
+        full_relations = get_relation_property_items(page_id, property_id)
+    except Exception:
+        return relation_list
+
+    return full_relations or relation_list
+
+
+def resolve_page_relations(page: dict, prop_name: str, lookup: dict) -> list[str]:
+    return resolve_relations(get_page_relations(page, prop_name), lookup)
+
+
 def area_to_mirror(page: dict, lookup: dict) -> tuple[str, str]:
     props = page["properties"]
     title = get_title(page)
     status = get_status(props)
-    goals    = resolve_relations((props.get("목표") or {}).get("relation", []), lookup)
-    projects = resolve_relations((props.get("프로젝트") or {}).get("relation", []), lookup)
-    notes    = resolve_relations((props.get("노트") or {}).get("relation", []), lookup)
+    goals    = resolve_page_relations(page, "목표", lookup)
+    projects = resolve_page_relations(page, "프로젝트", lookup)
+    notes    = resolve_page_relations(page, "노트", lookup)
     content = f"""---
 title: "{title}"
 type: area
@@ -696,8 +758,8 @@ def goal_to_mirror(page: dict, lookup: dict) -> tuple[str, str]:
     quarter = get_select(props, "분기 목표")
     start   = get_date(props, "시작일")
     end     = get_date(props, "종료일")
-    areas    = resolve_relations((props.get("영역 · 자원") or {}).get("relation", []), lookup)
-    projects = resolve_relations((props.get("프로젝트") or {}).get("relation", []), lookup)
+    areas    = resolve_page_relations(page, "영역 · 자원", lookup)
+    projects = resolve_page_relations(page, "프로젝트", lookup)
     content = f"""---
 title: "{title}"
 type: goal
@@ -739,10 +801,10 @@ def project_to_mirror(
     status = get_status(props)
     start  = get_date(props, "시작일")
     end    = get_date(props, "종료일")
-    areas  = resolve_relations((props.get("영역 · 자원") or {}).get("relation", []), lookup)
-    goals  = resolve_relations((props.get("목표") or {}).get("relation", []), lookup)
-    tasks  = resolve_relations((props.get("할 일") or {}).get("relation", []), lookup)
-    notes  = resolve_relations((props.get("노트") or {}).get("relation", []), lookup)
+    areas  = resolve_page_relations(page, "영역 · 자원", lookup)
+    goals  = resolve_page_relations(page, "목표", lookup)
+    tasks  = resolve_page_relations(page, "할 일", lookup)
+    notes  = resolve_page_relations(page, "노트", lookup)
     try:
         body = blocks_to_markdown(
             get_blocks(page["id"]),
@@ -795,8 +857,8 @@ def task_to_mirror(page: dict, lookup: dict) -> tuple[str, str]:
     date     = get_date(props, "날짜")
     clarify  = get_select(props, "명료화")
     contexts = [o["name"] for o in (props.get("다음 행동 상황") or {}).get("multi_select", [])]
-    projects = resolve_relations((props.get("프로젝트") or {}).get("relation", []), lookup)
-    notes    = resolve_relations((props.get("노트") or {}).get("relation", []), lookup)
+    projects = resolve_page_relations(page, "프로젝트", lookup)
+    notes    = resolve_page_relations(page, "노트", lookup)
     display_title = f"~~{title}~~" if done else title
     filename = build_filename(title, date)
     content = f"""---
@@ -839,9 +901,9 @@ def note_to_mirror(
     note_status = get_status(props, "노트 상태")
     category    = get_select(props, "분류")
     created     = (props.get("생성 일시") or {}).get("created_time", "")[:10]
-    areas         = resolve_relations((props.get("영역 · 자원") or {}).get("relation", []), lookup)
-    projects      = resolve_relations((props.get("프로젝트") or {}).get("relation", []), lookup)
-    related_notes = resolve_relations((props.get("연결된 노트") or {}).get("relation", []), lookup)
+    areas         = resolve_page_relations(page, "영역 · 자원", lookup)
+    projects      = resolve_page_relations(page, "프로젝트", lookup)
+    related_notes = resolve_page_relations(page, "연결된 노트", lookup)
     try:
         body = blocks_to_markdown(
             get_blocks(page["id"]),
