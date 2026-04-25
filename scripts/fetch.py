@@ -12,15 +12,51 @@ import sys
 import json
 import re
 import argparse
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from urllib.parse import quote
 
 import requests
 from dotenv import load_dotenv
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-load_dotenv(PROJECT_ROOT / ".env")
+ENV_FILE = PROJECT_ROOT / ".env"
+load_dotenv(ENV_FILE, override=True)
+
+
+Page = dict
+PageList = list[dict]
+PageMap = dict[str, list[dict]]
+MirrorCounts = dict[str, int]
+RelationLookup = dict[str, dict[str, str]]
+PageRenderer = Callable[[dict], tuple[str, str]]
+
+
+@dataclass(frozen=True)
+class MirrorPaths:
+    vault: Path
+    mirror: Path
+    diary_dir: Path
+    log_file: Path
+    state_file: Path
+
+
+@dataclass(frozen=True)
+class RunOptions:
+    overwrite: bool
+    mode: str
+    limit: int | None
+    prune: bool
+    show_prune_notice: bool = False
+
+
+@dataclass(frozen=True)
+class MirrorSnapshot:
+    diary_pages: PageList
+    para_pages: PageMap
+    link_context: dict
 
 
 def resolve_vault_path(raw_path: str) -> Path:
@@ -40,13 +76,6 @@ def resolve_vault_path(raw_path: str) -> Path:
             if mapped.exists() or mapped.parent.exists():
                 return mapped
 
-        posix_parts = [part for part in PurePosixPath(normalized).parts if part not in ("/", "")]
-        if PROJECT_ROOT.name in posix_parts:
-            idx = posix_parts.index(PROJECT_ROOT.name)
-            mapped = PROJECT_ROOT.parent.joinpath(*posix_parts[idx:])
-            if mapped.exists() or mapped.parent.exists():
-                return mapped
-
     candidate = Path(raw_path).expanduser()
     if candidate.exists():
         return candidate
@@ -57,10 +86,17 @@ NOTION_API_KEY = os.environ["NOTION_API_KEY"]
 NOTION_DIARY_DB_ID = os.environ["NOTION_DIARY_DB_ID"]
 RAW_VAULT = os.environ["OBSIDIAN_VAULT"]
 VAULT = resolve_vault_path(RAW_VAULT)
-MIRROR = VAULT / "mirror"
-DIARY_DIR = MIRROR / "diary"
-LOG_FILE = MIRROR / "log.md"
-STATE_FILE = MIRROR / ".state.json"
+PATHS = MirrorPaths(
+    vault=VAULT,
+    mirror=VAULT / "mirror",
+    diary_dir=VAULT / "mirror" / "diary",
+    log_file=VAULT / "mirror" / "log.md",
+    state_file=VAULT / "mirror" / ".state.json",
+)
+MIRROR = PATHS.mirror
+DIARY_DIR = PATHS.diary_dir
+LOG_FILE = PATHS.log_file
+STATE_FILE = PATHS.state_file
 
 HEADERS = {
     "Authorization": f"Bearer {NOTION_API_KEY}",
@@ -207,7 +243,7 @@ def extract_notion_page_id(value: str) -> str | None:
 
 
 def to_vault_link_target(path: Path) -> str:
-    return path.relative_to(VAULT).with_suffix("").as_posix()
+    return path.relative_to(PATHS.vault).with_suffix("").as_posix()
 
 
 def unique_target(targets: list[str]) -> str | None:
@@ -219,7 +255,7 @@ def unique_target(targets: list[str]) -> str | None:
 def build_local_link_index() -> dict:
     local_by_page_id: dict[str, str] = {}
     notes_by_slug: dict[str, set[str]] = {}
-    notes_root = VAULT / "notes"
+    notes_root = PATHS.vault / "notes"
 
     if notes_root.exists():
         for path in notes_root.rglob("*.md"):
@@ -229,7 +265,7 @@ def build_local_link_index() -> dict:
                 to_vault_link_target(path)
             )
 
-    for path in VAULT.rglob("*.md"):
+    for path in PATHS.vault.rglob("*.md"):
         if ".obsidian" in path.parts or not path.is_file():
             continue
         try:
@@ -469,6 +505,44 @@ def fmt_list(links: list[str]) -> str:
     return "\n".join(f"- {l}" for l in links) if links else "_없음_"
 
 
+def make_counts() -> MirrorCounts:
+    return {"written": 0, "skipped": 0, "errors": 0}
+
+
+def write_mirror_file(
+    out_path: Path,
+    content: str,
+    overwrite: bool,
+    counts: MirrorCounts,
+) -> bool:
+    if not overwrite and out_path.exists():
+        counts["skipped"] += 1
+        return False
+
+    out_path.write_text(
+        sanitize_obsidian_markdown(content),
+        encoding="utf-8",
+    )
+    counts["written"] += 1
+    return True
+
+
+def render_page_body(
+    page: Page,
+    link_context: dict | None = None,
+    suppress_errors: bool = False,
+) -> str:
+    try:
+        return blocks_to_markdown(
+            get_blocks(page["id"]),
+            link_context=link_context,
+        ).strip()
+    except Exception:
+        if suppress_errors:
+            return ""
+        raise
+
+
 def append_log(lines: list[str]):
     with LOG_FILE.open("a", encoding="utf-8") as f:
         f.writelines(lines)
@@ -607,10 +681,7 @@ def page_to_mirror(
     highlight = rich_text_to_md(highlight_rt) if highlight_rt else ""
     favorite = props.get("즐겨찾기", {}).get("checkbox", False)
     notion_url = page["url"]
-    body = blocks_to_markdown(
-        get_blocks(page["id"]),
-        link_context=link_context,
-    ).strip()
+    body = render_page_body(page, link_context=link_context)
     filename = build_filename(title, date)
     highlight_line = f'highlight: "{highlight}"' if highlight else 'highlight: ""'
     highlight_body = f"\n**하이라이트:** {highlight}\n" if highlight else ""
@@ -645,7 +716,7 @@ def fetch_diary(
     link_context: dict | None = None,
 ) -> dict:
     DIARY_DIR.mkdir(parents=True, exist_ok=True)
-    counts = {"written": 0, "skipped": 0, "errors": 0}
+    counts = make_counts()
     for page in pages:
         props = page["properties"]
         title_rt = props.get("제목", {}).get("title", [])
@@ -660,9 +731,7 @@ def fetch_diary(
         print(f"  → {filename}")
         try:
             filename, content = page_to_mirror(page, link_context=link_context)
-            content = sanitize_obsidian_markdown(content)
-            (DIARY_DIR / filename).write_text(content, encoding="utf-8")
-            counts["written"] += 1
+            write_mirror_file(DIARY_DIR / filename, content, overwrite, counts)
         except Exception as e:
             counts["errors"] += 1
             print(f"    오류: {e}", file=sys.stderr)
@@ -675,21 +744,25 @@ def fetch_diary(
 
 # ── PARA ──────────────────────────────────────────────────────────────────────
 
-def build_lookup(all_pages: dict) -> dict:
-    lookup = {}
+def build_lookup(all_pages: PageMap) -> RelationLookup:
+    lookup: RelationLookup = {}
     for db_key, pages in all_pages.items():
         for page in pages:
             title = get_title(page)
-            lookup[page["id"]] = {"title": title, "slug": to_slug(title), "db_key": db_key}
+            target = Path(build_output_relpath(db_key, page)).with_suffix("").as_posix()
+            lookup[page["id"]] = {"title": title, "target": target}
     return lookup
 
 
-def resolve_relations(relation_list: list[dict], lookup: dict) -> list[str]:
+def resolve_relations(
+    relation_list: list[dict],
+    lookup: RelationLookup,
+) -> list[str]:
     links = []
     for r in relation_list:
         info = lookup.get(r.get("id", ""))
         if info:
-            links.append(f"[[{info['db_key']}/{info['slug']}|{info['title']}]]")
+            links.append(f"[[{info['target']}|{info['title']}]]")
     return links
 
 
@@ -713,7 +786,11 @@ def get_page_relations(page: dict, prop_name: str) -> list[dict]:
     return full_relations or relation_list
 
 
-def resolve_page_relations(page: dict, prop_name: str, lookup: dict) -> list[str]:
+def resolve_page_relations(
+    page: dict,
+    prop_name: str,
+    lookup: RelationLookup,
+) -> list[str]:
     return resolve_relations(get_page_relations(page, prop_name), lookup)
 
 
@@ -805,13 +882,11 @@ def project_to_mirror(
     goals  = resolve_page_relations(page, "목표", lookup)
     tasks  = resolve_page_relations(page, "할 일", lookup)
     notes  = resolve_page_relations(page, "노트", lookup)
-    try:
-        body = blocks_to_markdown(
-            get_blocks(page["id"]),
-            link_context=link_context,
-        ).strip()
-    except Exception:
-        body = ""
+    body = render_page_body(
+        page,
+        link_context=link_context,
+        suppress_errors=True,
+    )
     content = f"""---
 title: "{title}"
 type: project
@@ -904,13 +979,11 @@ def note_to_mirror(
     areas         = resolve_page_relations(page, "영역 · 자원", lookup)
     projects      = resolve_page_relations(page, "프로젝트", lookup)
     related_notes = resolve_page_relations(page, "연결된 노트", lookup)
-    try:
-        body = blocks_to_markdown(
-            get_blocks(page["id"]),
-            link_context=link_context,
-        ).strip()
-    except Exception:
-        body = ""
+    body = render_page_body(
+        page,
+        link_context=link_context,
+        suppress_errors=True,
+    )
     content = f"""---
 title: "{title}"
 type: note
@@ -962,15 +1035,9 @@ def fetch_para(
 
     lookup = build_lookup(all_pages)
 
-    converters = {
-        "areas":    lambda p: area_to_mirror(p, lookup),
-        "goals":    lambda p: goal_to_mirror(p, lookup),
-        "projects": lambda p: project_to_mirror(p, lookup, link_context=link_context),
-        "tasks":    lambda p: task_to_mirror(p, lookup),
-        "notes":    lambda p: note_to_mirror(p, lookup, link_context=link_context),
-    }
+    converters = build_para_renderers(lookup, link_context)
 
-    counts = {"written": 0, "skipped": 0, "errors": 0}
+    counts = make_counts()
     for db_key, db_info in PARA_DATABASES.items():
         pages = all_pages[db_key]
         total = len(pages)
@@ -978,13 +1045,8 @@ def fetch_para(
         for i, page in enumerate(pages, 1):
             try:
                 filename, content = converters[db_key](page)
-                content = sanitize_obsidian_markdown(content)
                 out_path = MIRROR / db_key / filename
-                if not overwrite and out_path.exists():
-                    counts["skipped"] += 1
-                else:
-                    out_path.write_text(content, encoding="utf-8")
-                    counts["written"] += 1
+                write_mirror_file(out_path, content, overwrite, counts)
             except Exception as e:
                 counts["errors"] += 1
                 print(f"    오류 ({db_key}/{get_title(page)}): {e}", file=sys.stderr)
@@ -996,13 +1058,28 @@ def fetch_para(
 
 # ── main ──────────────────────────────────────────────────────────────────────
 
-def main():
+def build_para_renderers(
+    lookup: RelationLookup,
+    link_context: dict | None = None,
+) -> dict[str, PageRenderer]:
+    return {
+        "areas":    lambda p: area_to_mirror(p, lookup),
+        "goals":    lambda p: goal_to_mirror(p, lookup),
+        "projects": lambda p: project_to_mirror(p, lookup, link_context=link_context),
+        "tasks":    lambda p: task_to_mirror(p, lookup),
+        "notes":    lambda p: note_to_mirror(p, lookup, link_context=link_context),
+    }
+
+
+def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Notion → Obsidian mirror 복사")
     parser.add_argument("--all", action="store_true", help="전체 덮어쓰기")
     parser.add_argument("--test", action="store_true", help="DB별 10개만 처리")
     parser.add_argument("--prune", action="store_true", help=argparse.SUPPRESS)
-    args = parser.parse_args()
+    return parser.parse_args()
 
+
+def build_run_options(args: argparse.Namespace) -> RunOptions:
     overwrite = args.all or args.test
     mode = "전체 덮어쓰기" if overwrite else "없는 것만 추가"
     limit = 10 if args.test else None
@@ -1011,82 +1088,118 @@ def main():
         mode += f" [DB별 {limit}개]"
     else:
         mode += " [삭제 자동 동기화]"
-    print(f"[{mode}]\n")
-    if VAULT != Path(RAW_VAULT).expanduser():
-        print(f"Vault 경로 보정: {RAW_VAULT} -> {VAULT}\n")
-    if args.prune:
+    return RunOptions(
+        overwrite=overwrite,
+        mode=mode,
+        limit=limit,
+        prune=prune,
+        show_prune_notice=args.prune,
+    )
+
+
+def print_run_header(options: RunOptions):
+    print(f"[{options.mode}]\n")
+    print(f"설정 파일: {ENV_FILE}")
+    print(f"Vault 설정값: {RAW_VAULT}")
+    if PATHS.vault != Path(RAW_VAULT).expanduser():
+        print(f"Vault 경로 보정: {RAW_VAULT} -> {PATHS.vault}\n")
+    else:
+        print(f"Vault 적용 경로: {PATHS.vault}\n")
+    if options.show_prune_notice:
         print("--prune 는 이제 기본 동작입니다.\n")
 
+
+def query_snapshot(options: RunOptions) -> MirrorSnapshot:
     # diary / PARA query
-    diary_pages = query_diary_pages(limit=limit)
+    diary_pages = query_diary_pages(limit=options.limit)
 
     print()
 
-    all_pages = query_para_pages(limit=limit)
+    all_pages = query_para_pages(limit=options.limit)
     link_context = build_link_context(diary_pages, all_pages)
 
     print()
-
-    # write mirror files
-    diary_counts = fetch_diary(
-        diary_pages,
-        overwrite,
+    return MirrorSnapshot(
+        diary_pages=diary_pages,
+        para_pages=all_pages,
         link_context=link_context,
     )
 
-    print()
 
-    para_counts = fetch_para(
-        all_pages,
-        overwrite,
-        link_context=link_context,
-    )
+def build_current_managed(snapshot: MirrorSnapshot) -> dict[str, dict[str, str]]:
+    return {
+        "diary": build_managed_pages("diary", snapshot.diary_pages),
+        "areas": build_managed_pages("areas", snapshot.para_pages["areas"]),
+        "goals": build_managed_pages("goals", snapshot.para_pages["goals"]),
+        "projects": build_managed_pages("projects", snapshot.para_pages["projects"]),
+        "tasks": build_managed_pages("tasks", snapshot.para_pages["tasks"]),
+        "notes": build_managed_pages("notes", snapshot.para_pages["notes"]),
+    }
 
-    legacy_index = MIRROR / "index.md"
-    if legacy_index.exists():
-        legacy_index.unlink()
 
+def sync_mirror_state(
+    snapshot: MirrorSnapshot,
+    options: RunOptions,
+    diary_counts: MirrorCounts,
+    para_counts: MirrorCounts,
+) -> list[str]:
     deleted_paths: list[str] = []
     total_errors = diary_counts["errors"] + para_counts["errors"]
-    if limit is None:
-        state = load_state()
-        if total_errors == 0:
-            next_state = empty_state()
-            next_state["last_run"] = datetime.now().astimezone().isoformat()
+    if options.limit is not None:
+        return deleted_paths
 
-            current_managed = {
-                "diary": build_managed_pages("diary", diary_pages),
-                "areas": build_managed_pages("areas", all_pages["areas"]),
-                "goals": build_managed_pages("goals", all_pages["goals"]),
-                "projects": build_managed_pages("projects", all_pages["projects"]),
-                "tasks": build_managed_pages("tasks", all_pages["tasks"]),
-                "notes": build_managed_pages("notes", all_pages["notes"]),
-            }
+    state = load_state()
+    if total_errors != 0:
+        print("\n오류가 있어 .state.json 갱신과 삭제 동기화를 건너뜁니다.", file=sys.stderr)
+        return deleted_paths
 
-            for section in MANAGED_SECTIONS:
-                next_section, deleted = sync_state_section(
-                    section,
-                    state["managed"].get(section, make_state_section()),
-                    current_managed[section],
-                    prune=prune,
-                )
-                next_state["managed"][section] = next_section
-                deleted_paths.extend(deleted)
+    next_state = empty_state()
+    next_state["last_run"] = datetime.now().astimezone().isoformat()
+    current_managed = build_current_managed(snapshot)
 
-            save_state(next_state)
-        else:
-            print("\n오류가 있어 .state.json 갱신과 삭제 동기화를 건너뜁니다.", file=sys.stderr)
+    for section in MANAGED_SECTIONS:
+        next_section, deleted = sync_state_section(
+            section,
+            state["managed"].get(section, make_state_section()),
+            current_managed[section],
+            prune=options.prune,
+        )
+        next_state["managed"][section] = next_section
+        deleted_paths.extend(deleted)
 
+    save_state(next_state)
+    return deleted_paths
+
+
+def append_fetch_log(
+    snapshot: MirrorSnapshot,
+    mode: str,
+    diary_counts: MirrorCounts,
+    deleted_paths: list[str],
+):
     # 로그
     today = datetime.now().strftime("%Y-%m-%d")
     log_lines = [f"\n## [{today}] fetch | {mode}\n"]
     log_lines.append(f"- 일기: {diary_counts['written']}개 처리\n")
     for db_key, db_info in PARA_DATABASES.items():
-        log_lines.append(f"- {db_info['label']}: {len(all_pages[db_key])}개\n")
+        log_lines.append(f"- {db_info['label']}: {len(snapshot.para_pages[db_key])}개\n")
     if deleted_paths:
         log_lines.append(f"- 삭제 동기화: {len(deleted_paths)}개 삭제\n")
     append_log(log_lines)
 
+
+def remove_legacy_index():
+    legacy_index = PATHS.mirror / "index.md"
+    if legacy_index.exists():
+        legacy_index.unlink()
+
+
+def print_summary(
+    diary_counts: MirrorCounts,
+    para_counts: MirrorCounts,
+    deleted_paths: list[str],
+    prune: bool,
+):
     print(f"\n완료")
     print(
         f"  일기: {diary_counts['written']}개 처리, "
@@ -1100,6 +1213,37 @@ def main():
     )
     if prune:
         print(f"  삭제 동기화: {len(deleted_paths)}개 삭제")
+
+
+def run_fetch(options: RunOptions):
+    snapshot = query_snapshot(options)
+
+    # write mirror files
+    diary_counts = fetch_diary(
+        snapshot.diary_pages,
+        options.overwrite,
+        link_context=snapshot.link_context,
+    )
+
+    print()
+
+    para_counts = fetch_para(
+        snapshot.para_pages,
+        options.overwrite,
+        link_context=snapshot.link_context,
+    )
+
+    remove_legacy_index()
+    deleted_paths = sync_mirror_state(snapshot, options, diary_counts, para_counts)
+    append_fetch_log(snapshot, options.mode, diary_counts, deleted_paths)
+    print_summary(diary_counts, para_counts, deleted_paths, options.prune)
+
+
+def main():
+    args = parse_args()
+    options = build_run_options(args)
+    print_run_header(options)
+    run_fetch(options)
 
 
 if __name__ == "__main__":
