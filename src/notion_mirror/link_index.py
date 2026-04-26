@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 
 from notion_mirror.models import LinkContext, MirrorPaths, StatePageMap
+from notion_mirror.obsidian_format import format_obsidian_wikilink
 
 NOTION_URL_MARKER = "notion.so/"
 NOTION_PAGE_ID_RE = re.compile(r"([0-9a-fA-F]{32})")
@@ -165,4 +166,4 @@ def resolve_obsidian_page_link(
         return None
 
     alias = text or page_id
-    return f"[[{target}|{alias}]]"
+    return format_obsidian_wikilink(target, alias)

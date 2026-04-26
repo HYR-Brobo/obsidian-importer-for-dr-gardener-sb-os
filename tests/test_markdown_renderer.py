@@ -49,6 +49,37 @@ class MarkdownRendererTests(unittest.TestCase):
 
         self.assertEqual(markdown, "[[mirror/notes/related-note|관련 노트]]")
 
+    def test_notion_page_mention_sanitizes_obsidian_alias_reserved_chars(self) -> None:
+        page_id = normalize_notion_page_id("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+        link_context = LinkContext(
+            local_by_page_id={},
+            notes_by_slug={},
+            future_by_page_id={page_id: "mirror/notes/related-note"},
+        )
+
+        markdown = rich_text_to_md(
+            [rich_text('(1) SF 단편 영화 "R\'ha" | [Presented] by DUST', page_id=page_id)],
+            link_context=link_context,
+        )
+
+        self.assertEqual(
+            markdown,
+            '[[mirror/notes/related-note|(1) SF 단편 영화 "R\'ha" ｜ ［Presented］ by DUST]]',
+        )
+
+    def test_external_link_escapes_markdown_link_text_and_wraps_url(self) -> None:
+        markdown = rich_text_to_md(
+            [
+                {
+                    "plain_text": "Docs [draft]",
+                    "annotations": {},
+                    "href": "https://example.com/a(b)",
+                }
+            ]
+        )
+
+        self.assertEqual(markdown, r"[Docs \[draft\]](<https://example.com/a(b)>)")
+
 
 if __name__ == "__main__":
     unittest.main()

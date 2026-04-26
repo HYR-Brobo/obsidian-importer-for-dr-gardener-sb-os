@@ -3,6 +3,7 @@ from __future__ import annotations
 from notion_mirror.link_index import get_page_id, normalize_notion_page_id, normalize_reference_ids
 from notion_mirror.markdown_renderer import rich_text_to_md
 from notion_mirror.models import PropertyNames, RelationLookup, RenderContext, RenderedPage
+from notion_mirror.obsidian_format import format_obsidian_wikilink
 
 AREA_RELATION_PROPERTIES = ("영역 · 자원", "영역·자원")
 TASK_RELATION_PROPERTIES = ("할 일", "할일")
@@ -54,7 +55,7 @@ def resolve_relations(
             reference_ids.add(relation_id)
         info = lookup.get(relation_id)
         if info:
-            links.append(f"[[{info['target']}|{info['title']}]]")
+            links.append(format_obsidian_wikilink(info["target"], info["title"]))
     return links
 
 

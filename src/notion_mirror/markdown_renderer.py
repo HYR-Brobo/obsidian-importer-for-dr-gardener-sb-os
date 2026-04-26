@@ -5,6 +5,7 @@ import sys
 from notion_mirror import messages
 from notion_mirror.link_index import extract_notion_page_id, normalize_notion_page_id, resolve_obsidian_page_link
 from notion_mirror.models import LinkContext, Page, RenderContext
+from notion_mirror.obsidian_format import format_markdown_link
 
 
 def extract_rich_text_reference_id(rt: dict) -> str | None:
@@ -36,7 +37,7 @@ def rich_text_to_md(
         text = resolve_obsidian_page_link(plain_text, reference_id or "", link_context)
         if text is None:
             if href:
-                text = f"[{plain_text}]({href})"
+                text = format_markdown_link(plain_text, href)
             else:
                 text = plain_text
         if annotations.get("bold"):

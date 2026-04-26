@@ -70,6 +70,36 @@ class RelationsTests(unittest.TestCase):
         self.assertEqual(links, ["[[mirror/notes/linked-note|연결 노트]]"])
         self.assertEqual(reference_ids, {"cccccccccccccccccccccccccccccccc"})
 
+    def test_resolve_page_relations_sanitizes_obsidian_alias_reserved_chars(self) -> None:
+        page = {
+            "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "properties": {
+                "노트": {
+                    "type": "relation",
+                    "has_more": False,
+                    "relation": [{"id": "cccccccccccccccccccccccccccccccc"}],
+                }
+            },
+        }
+        context = RenderContext(
+            lookup={
+                "cccccccccccccccccccccccccccccccc": {
+                    "title": '(1) SF 단편 영화 "R\'ha" | [Presented] by DUST',
+                    "target": "mirror/notes/linked-note",
+                }
+            },
+            link_context=LinkContext(local_by_page_id={}, notes_by_slug={}, future_by_page_id={}),
+            block_children_provider=lambda _block_id: [],
+            relation_property_provider=lambda _page_id, _property_id: [],
+        )
+
+        links = resolve_page_relations(page, "노트", context)
+
+        self.assertEqual(
+            links,
+            ['[[mirror/notes/linked-note|(1) SF 단편 영화 "R\'ha" ｜ ［Presented］ by DUST]]'],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
