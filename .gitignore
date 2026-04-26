@@ -7,5 +7,7 @@ mcp-oauth-tokens.json
 second-os/
 __pycache__/
 *.pyc
+.tmp_tests/
+tmp_tests/
 second-brain-os-skill
 .claude

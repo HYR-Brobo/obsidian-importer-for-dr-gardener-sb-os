@@ -1,0 +1,355 @@
+from __future__ import annotations
+
+import sys
+from datetime import datetime, timedelta, timezone
+
+from notion_mirror import messages
+from notion_mirror.link_index import build_link_context, get_page_id, normalize_notion_page_id
+from notion_mirror.models import MirrorCounts, MirrorSnapshot, RunOptions, SectionSpec, StatePageMap
+from notion_mirror.notion_client import NotionClient, is_live_page
+from notion_mirror.state_store import StateStore
+
+SYNC_OVERLAP_SECONDS = 60
+
+
+def to_iso_z(value: datetime) -> str:
+    return value.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def parse_iso_datetime(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    normalized = value.strip()
+    if normalized.endswith("Z"):
+        normalized = normalized[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+class SyncEngine:
+    def __init__(
+        self,
+        notion_client: NotionClient,
+        state_store: StateStore,
+        specs: dict[str, SectionSpec],
+    ) -> None:
+        self.notion_client = notion_client
+        self.state_store = state_store
+        self.specs = specs
+        self.sections = list(specs.keys())
+        self.para_specs = [spec for spec in specs.values() if spec.group == "para"]
+
+    def build_incremental_filter(self, start_time: str, end_time: str) -> dict:
+        return {
+            "and": [
+                {
+                    "timestamp": "last_edited_time",
+                    "last_edited_time": {"on_or_after": start_time},
+                },
+                {
+                    "timestamp": "last_edited_time",
+                    "last_edited_time": {"before": end_time},
+                },
+            ]
+        }
+
+    def get_section_cursor(
+        self,
+        section_state: dict,
+        minimum_window_start: str | None = None,
+    ) -> str | None:
+        if not section_state.get("pages") and not section_state.get("known_paths"):
+            return None
+
+        candidates: list[datetime] = []
+        raw_cursor = section_state.get("last_successful_sync_at")
+        parsed_cursor = parse_iso_datetime(raw_cursor)
+        if parsed_cursor is not None:
+            candidates.append(parsed_cursor - timedelta(seconds=SYNC_OVERLAP_SECONDS))
+
+        parsed_window = parse_iso_datetime(minimum_window_start)
+        if parsed_window is not None:
+            candidates.append(parsed_window)
+
+        if not candidates:
+            return None
+        return to_iso_z(min(candidates))
+
+    def collect_retired_page_ids(self, pages: list[dict]) -> list[str]:
+        return [
+            normalize_notion_page_id(page.get("id", "")) or page.get("id", "")
+            for page in pages
+            if not is_live_page(page)
+        ]
+
+    def build_render_targets(
+        self,
+        changed_pages: dict[str, list[dict]],
+        fetched_referrers: dict[str, list[dict]],
+    ) -> dict[str, list[dict]]:
+        targets: dict[str, list[dict]] = {section: [] for section in self.sections}
+        seen_ids_by_section: dict[str, set[str]] = {section: set() for section in self.sections}
+
+        for source in (changed_pages, fetched_referrers):
+            for section, pages in source.items():
+                for page in pages:
+                    page_id = get_page_id(page)
+                    if not page_id or page_id in seen_ids_by_section[section]:
+                        continue
+                    seen_ids_by_section[section].add(page_id)
+                    targets[section].append(page)
+
+        return targets
+
+    def fetch_pages_by_id(
+        self,
+        page_ids: set[str],
+        page_catalog: dict[str, dict],
+    ) -> dict[str, list[dict]]:
+        fetched: dict[str, list[dict]] = {section: [] for section in self.sections}
+        for page_id in sorted(page_ids):
+            entry = page_catalog.get(page_id)
+            if not entry:
+                continue
+            section = entry.get("section", "")
+            if section not in fetched:
+                continue
+            page = self.notion_client.get_page(page_id)
+            if not is_live_page(page):
+                continue
+            fetched[section].append(page)
+        return fetched
+
+    def query_section_pages(
+        self,
+        spec: SectionSpec,
+        options: RunOptions,
+        section_state: dict,
+    ) -> tuple[list[dict], list[str], StatePageMap]:
+        minimum_window_start = None
+        if options.incremental:
+            sync_started = parse_iso_datetime(options.sync_started_at) or datetime.now(timezone.utc)
+            minimum_window_start = to_iso_z(sync_started - timedelta(days=options.window_days))
+        cursor = (
+            self.get_section_cursor(section_state, minimum_window_start)
+            if options.incremental
+            else None
+        )
+        sorts = [{"property": "날짜", "direction": "descending"}] if spec.sort_by_date else None
+        if cursor:
+            pages = self.notion_client.query_db_filtered(
+                spec.db_id,
+                filter_obj=self.build_incremental_filter(cursor, options.sync_started_at),
+                sorts=sorts,
+                label=spec.label,
+                limit=options.limit,
+                live_only=False,
+            )
+        else:
+            pages = self.notion_client.query_db(
+                spec.db_id,
+                sort_by_date=spec.sort_by_date,
+                label=spec.label,
+                limit=options.limit,
+            )
+        live_pages = [page for page in pages if is_live_page(page)]
+        retired_page_ids = self.collect_retired_page_ids(pages)
+        changed_pages = self.state_store.build_managed_pages(spec.key, live_pages)
+        return live_pages, retired_page_ids, changed_pages
+
+    def query_diary_snapshot(
+        self,
+        options: RunOptions,
+        section_state: dict,
+    ) -> tuple[list[dict], list[str], StatePageMap]:
+        suffix = messages.QUERY_LIMIT_SUFFIX.format(limit=options.limit) if options.limit else ""
+        print(messages.QUERY_DIARY + suffix)
+        spec = self.specs["diary"]
+        pages, retired_page_ids, changed_pages = self.query_section_pages(
+            spec,
+            options,
+            section_state,
+        )
+        print(messages.QUERY_FOUND.format(count=len(pages)))
+        return pages, retired_page_ids, changed_pages
+
+    def query_para_snapshot(
+        self,
+        options: RunOptions,
+        state: dict,
+    ) -> tuple[dict[str, list[dict]], dict[str, list[str]], dict[str, StatePageMap]]:
+        suffix = messages.QUERY_DB_LIMIT_SUFFIX.format(limit=options.limit) if options.limit else ""
+        print(messages.QUERY_PARA + suffix)
+        all_pages: dict[str, list[dict]] = {}
+        retired_page_ids: dict[str, list[str]] = {}
+        changed_pages: dict[str, StatePageMap] = {}
+        for spec in self.para_specs:
+            print(f"  {spec.label}...", end=" ", flush=True)
+            pages, retired_ids, section_changed = self.query_section_pages(
+                spec,
+                options,
+                state["managed"].get(spec.key, self.state_store.make_state_section()),
+            )
+            all_pages[spec.key] = pages
+            retired_page_ids[spec.key] = retired_ids
+            changed_pages[spec.key] = section_changed
+            print(messages.QUERY_SECTION_TOTAL.format(count=len(pages)))
+        return all_pages, retired_page_ids, changed_pages
+
+    def merge_snapshot_section(
+        self,
+        section_state: dict,
+        changed_pages: StatePageMap,
+        retired_page_ids: list[str],
+        incremental: bool,
+    ) -> StatePageMap:
+        if not incremental or self.get_section_cursor(section_state) is None:
+            return changed_pages
+
+        return self.state_store.merge_managed_pages(
+            section_state.get("pages", {}),
+            changed_pages,
+            retired_page_ids,
+        )
+
+    def query_snapshot(self, options: RunOptions, state: dict) -> MirrorSnapshot:
+        previous_managed_pages = {
+            section: {
+                page_id: self.state_store.normalize_state_page_entry(section, page_id, entry)
+                for page_id, entry in state["managed"].get(
+                    section,
+                    self.state_store.make_state_section(),
+                ).get("pages", {}).items()
+            }
+            for section in self.sections
+        }
+
+        diary_pages, diary_retired, diary_changed = self.query_diary_snapshot(
+            options,
+            state["managed"].get("diary", self.state_store.make_state_section()),
+        )
+
+        print()
+
+        para_pages, para_retired, para_changed = self.query_para_snapshot(options, state)
+        retired_page_ids = {"diary": diary_retired, **para_retired}
+
+        queried_pages = {"diary": diary_pages, **para_pages}
+        queried_changed_pages = {"diary": diary_changed, **para_changed}
+
+        render_pages = queried_pages
+        managed_pages: dict[str, StatePageMap] = {}
+
+        if options.incremental:
+            changed_or_retired_ids: set[str] = set()
+            for section in self.sections:
+                changed_or_retired_ids.update(queried_changed_pages.get(section, {}).keys())
+                changed_or_retired_ids.update(retired_page_ids.get(section, []))
+
+            reverse_refs = self.state_store.build_reverse_reference_index(previous_managed_pages)
+            page_catalog = self.state_store.build_page_catalog(previous_managed_pages)
+            referrer_page_ids: set[str] = set()
+            for page_id in changed_or_retired_ids:
+                referrer_page_ids.update(reverse_refs.get(page_id, set()))
+
+            already_queried_ids = {
+                get_page_id(page)
+                for section in self.sections
+                for page in queried_pages.get(section, [])
+            }
+            referrer_page_ids -= already_queried_ids
+
+            if referrer_page_ids:
+                print(messages.QUERY_REFERRERS.format(count=len(referrer_page_ids)), flush=True)
+
+            fetched_referrers = self.fetch_pages_by_id(referrer_page_ids, page_catalog)
+            render_pages = self.build_render_targets(queried_pages, fetched_referrers)
+
+            for section in self.sections:
+                managed_pages[section] = self.state_store.merge_managed_pages(
+                    previous_managed_pages.get(section, {}),
+                    self.state_store.build_managed_pages(section, render_pages.get(section, [])),
+                    retired_page_ids.get(section, []),
+                )
+        else:
+            for section in self.sections:
+                managed_pages[section] = self.merge_snapshot_section(
+                    state["managed"].get(section, self.state_store.make_state_section()),
+                    queried_changed_pages.get(section, {}),
+                    retired_page_ids.get(section, []),
+                    options.incremental,
+                )
+
+        link_context = build_link_context(self.state_store.paths, managed_pages)
+
+        print()
+        return MirrorSnapshot(
+            diary_pages=render_pages["diary"],
+            para_pages={spec.key: render_pages[spec.key] for spec in self.para_specs},
+            link_context=link_context,
+            managed_pages=managed_pages,
+            retired_page_ids=retired_page_ids,
+        )
+
+    def sync_mirror_state(
+        self,
+        snapshot: MirrorSnapshot,
+        state: dict,
+        options: RunOptions,
+        diary_counts: MirrorCounts,
+        para_counts: MirrorCounts,
+    ) -> list[str]:
+        deleted_paths: list[str] = []
+        total_errors = diary_counts["errors"] + para_counts["errors"]
+        if options.limit is not None:
+            return deleted_paths
+
+        if total_errors != 0:
+            print(f"\n{messages.STATE_SKIP_ON_ERROR}", file=sys.stderr)
+            return deleted_paths
+
+        next_state = self.state_store.empty_state()
+        next_state["last_run"] = options.sync_started_at
+        prune_plan: dict[str, tuple[list[str], set[str]]] = {}
+
+        for section in self.sections:
+            prev_section = state["managed"].get(section, self.state_store.make_state_section())
+            next_section, stale_paths, current_paths = self.state_store.prepare_state_section(
+                section,
+                {
+                    **prev_section,
+                    "last_successful_sync_at": options.sync_started_at,
+                },
+                snapshot.managed_pages[section],
+            )
+            next_state["managed"][section] = next_section
+            prune_plan[section] = (stale_paths, current_paths)
+
+        self.state_store.save_state(next_state)
+
+        if not options.prune:
+            return deleted_paths
+
+        final_state = self.state_store.empty_state()
+        final_state["last_run"] = next_state["last_run"]
+        for section in self.sections:
+            section_state = next_state["managed"][section]
+            stale_paths, current_paths = prune_plan[section]
+            remaining_stale = set(stale_paths)
+            for rel_path in stale_paths:
+                if self.state_store.delete_managed_file(rel_path):
+                    deleted_paths.append(rel_path)
+                    remaining_stale.discard(rel_path)
+            final_state["managed"][section] = self.state_store.make_state_section(
+                pages=section_state.get("pages", {}),
+                known_paths=sorted(current_paths | remaining_stale),
+                last_successful_sync_at=section_state.get("last_successful_sync_at"),
+            )
+
+        self.state_store.save_state(final_state)
+        return deleted_paths
