@@ -61,6 +61,7 @@ MirrorCounts = dict[str, int]
 RelationLookup = dict[str, dict[str, str]]
 PageRenderer = Callable[[dict], tuple[str, str]]
 StatePageMap = dict[str, dict[str, str]]
+PropertyNames = str | tuple[str, ...] | list[str]
 
 
 @dataclass(frozen=True)
@@ -145,6 +146,7 @@ PARA_DATABASES = {
     "projects": {"id": require_env("NOTION_PROJECTS_DB_ID"), "label": "프로젝트"},
     "tasks":    {"id": require_env("NOTION_TASKS_DB_ID"),    "label": "할일"},
     "notes":    {"id": require_env("NOTION_NOTES_DB_ID"),    "label": "노트"},
+    "books":    {"id": require_env("NOTION_BOOKS_DB_ID"),    "label": "책"},
 }
 MANAGED_SECTIONS = ["diary", *PARA_DATABASES.keys()]
 NAMU_FOOTNOTE_LINK_RE = re.compile(
@@ -159,6 +161,11 @@ RELATION_PROPERTY_CACHE: dict[tuple[str, str], list[dict]] = {}
 SYNC_OVERLAP_SECONDS = 60
 NOTION_RETRY_ATTEMPTS = 4
 NOTION_RETRY_BACKOFF_SECONDS = 1.5
+AREA_RELATION_PROPERTIES = ("영역 · 자원", "영역·자원")
+TASK_RELATION_PROPERTIES = ("할 일", "할일")
+NOTE_RELATION_PROPERTIES = ("노트",)
+RELATED_NOTE_RELATION_PROPERTIES = ("연결된 노트", "노트")
+BOOK_RELATION_PROPERTIES = ("연결된 책", "책")
 
 
 def utc_now() -> datetime:
@@ -369,6 +376,12 @@ def get_relation_property_items(page_id: str, property_id: str) -> list[dict]:
 
     RELATION_PROPERTY_CACHE[cache_key] = relations
     return relations
+
+
+def iter_property_names(prop_names: PropertyNames) -> list[str]:
+    if isinstance(prop_names, str):
+        return [prop_names]
+    return [name for name in prop_names if name]
 
 
 def sanitize_obsidian_markdown(content: str) -> str:
@@ -590,7 +603,13 @@ def blocks_to_markdown(
         if block.get("has_children"):
             try:
                 children = get_blocks(block["id"])
-                child_depth = depth if expand_toggles and block.get("type") == "toggle" else depth + 1
+                if expand_toggles and block.get("type") == "toggle":
+                    # Expanded toggles become headings, so their children should
+                    # render as normal body content instead of staying indented
+                    # under the original toggle/list nesting.
+                    child_depth = 0
+                else:
+                    child_depth = depth + 1
                 child_md = blocks_to_markdown(
                     children,
                     child_depth,
@@ -754,10 +773,15 @@ def load_state() -> dict:
             page_id: normalize_state_page_entry(page_id, entry)
             for page_id, entry in (section_raw.get("pages", {}) or {}).items()
         }
+        has_existing_section_state = section in managed
         state["managed"][section] = make_state_section(
             pages=pages,
             known_paths=section_raw.get("known_paths", []),
-            last_successful_sync_at=section_raw.get("last_successful_sync_at") or raw.get("last_run"),
+            last_successful_sync_at=(
+                section_raw.get("last_successful_sync_at") or raw.get("last_run")
+                if has_existing_section_state
+                else None
+            ),
         )
     return state
 
@@ -825,6 +849,9 @@ def build_incremental_filter(start_time: str, end_time: str) -> dict:
 
 
 def get_section_cursor(section_state: dict) -> str | None:
+    if not section_state.get("pages") and not section_state.get("known_paths"):
+        return None
+
     raw_cursor = section_state.get("last_successful_sync_at")
     parsed = parse_iso_datetime(raw_cursor)
     if parsed is None:
@@ -1060,32 +1087,39 @@ def resolve_relations(
     return links
 
 
-def get_page_relations(page: dict, prop_name: str) -> list[dict]:
-    prop = (page.get("properties") or {}).get(prop_name) or {}
-    relation_list = prop.get("relation", [])
+def get_page_relations(page: dict, prop_names: PropertyNames) -> list[dict]:
+    props = page.get("properties") or {}
+    for prop_name in iter_property_names(prop_names):
+        prop = props.get(prop_name) or {}
+        relation_list = prop.get("relation", [])
 
-    if prop.get("type") != "relation" or not prop.get("has_more"):
-        return relation_list
+        if prop.get("type") != "relation":
+            continue
 
-    page_id = page.get("id", "")
-    property_id = prop.get("id", "")
-    if not page_id or not property_id:
-        return relation_list
+        if not prop.get("has_more"):
+            return relation_list
 
-    try:
-        full_relations = get_relation_property_items(page_id, property_id)
-    except Exception:
-        return relation_list
+        page_id = page.get("id", "")
+        property_id = prop.get("id", "")
+        if not page_id or not property_id:
+            return relation_list
 
-    return full_relations or relation_list
+        try:
+            full_relations = get_relation_property_items(page_id, property_id)
+        except Exception:
+            return relation_list
+
+        return full_relations or relation_list
+
+    return []
 
 
 def resolve_page_relations(
     page: dict,
-    prop_name: str,
+    prop_names: PropertyNames,
     lookup: RelationLookup,
 ) -> list[str]:
-    return resolve_relations(get_page_relations(page, prop_name), lookup)
+    return resolve_relations(get_page_relations(page, prop_names), lookup)
 
 
 def area_to_mirror(page: dict, lookup: dict) -> tuple[str, str]:
@@ -1094,7 +1128,7 @@ def area_to_mirror(page: dict, lookup: dict) -> tuple[str, str]:
     status = get_status(props)
     goals    = resolve_page_relations(page, "목표", lookup)
     projects = resolve_page_relations(page, "프로젝트", lookup)
-    notes    = resolve_page_relations(page, "노트", lookup)
+    notes    = resolve_page_relations(page, NOTE_RELATION_PROPERTIES, lookup)
     content = f"""---
 title: "{title}"
 type: area
@@ -1151,7 +1185,7 @@ def goal_to_mirror(page: dict, lookup: dict) -> tuple[str, str]:
     quarter = get_select(props, "분기 목표")
     start   = get_date(props, "시작일")
     end     = get_date(props, "종료일")
-    areas    = resolve_page_relations(page, "영역 · 자원", lookup)
+    areas    = resolve_page_relations(page, AREA_RELATION_PROPERTIES, lookup)
     projects = resolve_page_relations(page, "프로젝트", lookup)
     content = f"""---
 title: "{title}"
@@ -1194,10 +1228,10 @@ def project_to_mirror(
     status = get_status(props)
     start  = get_date(props, "시작일")
     end    = get_date(props, "종료일")
-    areas  = resolve_page_relations(page, "영역 · 자원", lookup)
+    areas  = resolve_page_relations(page, AREA_RELATION_PROPERTIES, lookup)
     goals  = resolve_page_relations(page, "목표", lookup)
-    tasks  = resolve_page_relations(page, "할 일", lookup)
-    notes  = resolve_page_relations(page, "노트", lookup)
+    tasks  = resolve_page_relations(page, TASK_RELATION_PROPERTIES, lookup)
+    notes  = resolve_page_relations(page, NOTE_RELATION_PROPERTIES, lookup)
     body = render_page_body(
         page,
         link_context=link_context,
@@ -1248,7 +1282,7 @@ def task_to_mirror(page: dict, lookup: dict) -> tuple[str, str]:
     clarify  = get_select(props, "명료화")
     contexts = [o["name"] for o in (props.get("다음 행동 상황") or {}).get("multi_select", [])]
     projects = resolve_page_relations(page, "프로젝트", lookup)
-    notes    = resolve_page_relations(page, "노트", lookup)
+    notes    = resolve_page_relations(page, RELATED_NOTE_RELATION_PROPERTIES, lookup)
     display_title = f"~~{title}~~" if done else title
     filename = build_filename(title, date)
     content = f"""---
@@ -1291,9 +1325,11 @@ def note_to_mirror(
     note_status = get_status(props, "노트 상태")
     category    = get_select(props, "분류")
     created     = (props.get("생성 일시") or {}).get("created_time", "")[:10]
-    areas         = resolve_page_relations(page, "영역 · 자원", lookup)
+    areas         = resolve_page_relations(page, AREA_RELATION_PROPERTIES, lookup)
     projects      = resolve_page_relations(page, "프로젝트", lookup)
-    related_notes = resolve_page_relations(page, "연결된 노트", lookup)
+    tasks         = resolve_page_relations(page, TASK_RELATION_PROPERTIES, lookup)
+    related_notes = resolve_page_relations(page, RELATED_NOTE_RELATION_PROPERTIES, lookup)
+    books         = resolve_page_relations(page, BOOK_RELATION_PROPERTIES, lookup)
     body = render_page_body(
         page,
         link_context=link_context,
@@ -1319,6 +1355,48 @@ notion_url: {page["url"]}
 ## 프로젝트
 
 {fmt_list(projects)}
+
+## 연결된 할일
+
+{fmt_list(tasks)}
+
+## 연결된 노트
+
+{fmt_list(related_notes)}
+
+## 연결된 책
+
+{fmt_list(books)}
+"""
+    if body:
+        content += f"\n## 내용\n\n{body}\n"
+    return build_filename(title), content
+
+
+def book_to_mirror(
+    page: dict,
+    lookup: dict,
+    link_context: dict | None = None,
+) -> tuple[str, str]:
+    props = page["properties"]
+    title = get_title(page)
+    status = get_status(props)
+    related_notes = resolve_page_relations(page, RELATED_NOTE_RELATION_PROPERTIES, lookup)
+    body = render_page_body(
+        page,
+        link_context=link_context,
+        expand_toggles=True,
+    )
+    content = f"""---
+title: "{title}"
+type: book
+status: {status}
+notion_url: {page["url"]}
+---
+
+# {title}
+
+**상태:** {status}
 
 ## 연결된 노트
 
@@ -1398,6 +1476,7 @@ def build_para_renderers(
         "projects": lambda p: project_to_mirror(p, lookup, link_context=link_context),
         "tasks":    lambda p: task_to_mirror(p, lookup),
         "notes":    lambda p: note_to_mirror(p, lookup, link_context=link_context),
+        "books":    lambda p: book_to_mirror(p, lookup, link_context=link_context),
     }
 
 

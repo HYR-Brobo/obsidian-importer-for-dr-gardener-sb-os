@@ -30,7 +30,8 @@ second-os/mirror/
 ├── goals/            # PARA — 목표
 ├── projects/         # PARA — 프로젝트
 ├── tasks/            # PARA — 할일
-└── notes/            # PARA — 노트
+├── notes/            # PARA — 노트
+└── books/            # PARA — 책
 ```
 
 ## 파일명 규칙
@@ -71,7 +72,7 @@ tags: [일기]
 - DB: 일기장
 - ENV: `NOTION_DIARYBOOKS_DB_ID`
 - 주요 프로퍼티: 이름, 일기
-- PARA DB ENV: `NOTION_AREAS_DB_ID`, `NOTION_GOALS_DB_ID`, `NOTION_PROJECTS_DB_ID`, `NOTION_TASKS_DB_ID`, `NOTION_NOTES_DB_ID`
+- PARA DB ENV: `NOTION_AREAS_DB_ID`, `NOTION_GOALS_DB_ID`, `NOTION_PROJECTS_DB_ID`, `NOTION_TASKS_DB_ID`, `NOTION_NOTES_DB_ID`, `NOTION_BOOKS_DB_ID`
 
 ## 운영 규칙
 
