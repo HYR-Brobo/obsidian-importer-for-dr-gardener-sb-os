@@ -35,6 +35,7 @@ def append_fetch_log(
     snapshot: MirrorSnapshot,
     mode: str,
     diary_counts: MirrorCounts,
+    retired_count: int,
     deleted_paths: list[str],
 ) -> None:
     today = datetime.now().strftime("%Y-%m-%d")
@@ -42,8 +43,12 @@ def append_fetch_log(
     log_lines.append(f"- 일기: {diary_counts['written']}개 처리\n")
     for spec in para_specs:
         log_lines.append(f"- {spec.label}: {len(snapshot.para_pages[spec.key])}개\n")
+    if retired_count:
+        log_lines.append(f"- 삭제 감지: {retired_count}개\n")
     if deleted_paths:
         log_lines.append(f"- 삭제 동기화: {len(deleted_paths)}개 삭제\n")
+        for rel_path in deleted_paths:
+            log_lines.append(f"  - {rel_path}\n")
     append_log(config.paths.log_file, log_lines)
 
 
@@ -171,6 +176,7 @@ def run_fetch(options: RunOptions) -> None:
     )
 
     remove_legacy_index(config.paths)
+    retired_count = sum(len(page_ids) for page_ids in snapshot.retired_page_ids.values())
     deleted_paths = sync_engine.sync_mirror_state(
         snapshot,
         state,
@@ -178,8 +184,16 @@ def run_fetch(options: RunOptions) -> None:
         diary_counts,
         para_counts,
     )
-    append_fetch_log(config, para_specs, snapshot, options.mode, diary_counts, deleted_paths)
-    print_summary(diary_counts, para_counts, deleted_paths, options.prune)
+    append_fetch_log(
+        config,
+        para_specs,
+        snapshot,
+        options.mode,
+        diary_counts,
+        retired_count,
+        deleted_paths,
+    )
+    print_summary(diary_counts, para_counts, retired_count, deleted_paths, options.prune)
 
 
 def main(argv: list[str] | None = None) -> None:

@@ -18,7 +18,8 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--test", action="store_true", help=messages.OPTION_HELP_TEST)
     parser.add_argument("--day", action="store_true", help=messages.OPTION_HELP_DAY)
     parser.add_argument("--week", action="store_true", help=messages.OPTION_HELP_WEEK)
-    parser.add_argument("--prune", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--delete", dest="prune", action="store_true", help=messages.OPTION_HELP_DELETE)
+    parser.add_argument("--prune", dest="prune", action="store_true", help=argparse.SUPPRESS)
     return parser
 
 
@@ -58,13 +59,14 @@ def build_run_options(args: argparse.Namespace) -> RunOptions:
     overwrite = True
     mode = messages.MODE_INCREMENTAL if incremental else messages.MODE_FULL
     limit = 10 if args.test else None
-    prune = limit is None
+    prune = bool(args.prune and limit is None)
     if args.test:
         mode += messages.MODE_TEST_SUFFIX.format(limit=limit)
-    elif args.window_days is None:
-        mode += messages.MODE_INCREMENTAL_AUTO_SUFFIX
-    else:
-        mode += messages.MODE_INCREMENTAL_SUFFIX.format(window_days=args.window_days)
+    elif incremental:
+        if args.window_days is None:
+            mode += messages.MODE_INCREMENTAL_AUTO_SUFFIX
+        else:
+            mode += messages.MODE_INCREMENTAL_SUFFIX.format(window_days=args.window_days)
     sync_started_at = (
         datetime.now(timezone.utc)
         .replace(microsecond=0)
@@ -79,7 +81,7 @@ def build_run_options(args: argparse.Namespace) -> RunOptions:
         prune=prune,
         sync_started_at=sync_started_at,
         window_days=args.window_days,
-        show_prune_notice=args.prune,
+        show_prune_notice=prune,
     )
 
 
@@ -113,6 +115,7 @@ def print_run_header(options: RunOptions, config: AppConfig) -> None:
 def build_summary_lines(
     diary_counts: MirrorCounts,
     para_counts: MirrorCounts,
+    retired_count: int,
     deleted_paths: list[str],
     prune: bool,
 ) -> list[str]:
@@ -132,15 +135,24 @@ def build_summary_lines(
         )
     )
     if prune:
+        if retired_count:
+            lines.append(messages.SUMMARY_PRUNE_DETECTED.format(count=retired_count))
+        else:
+            lines.append(messages.SUMMARY_PRUNE_NONE)
         lines.append(messages.SUMMARY_PRUNE.format(count=len(deleted_paths)))
+        if retired_count and not deleted_paths:
+            lines.append(messages.SUMMARY_PRUNE_NO_MATCH)
+        for rel_path in deleted_paths:
+            lines.append(messages.SUMMARY_PRUNE_PATH.format(path=rel_path))
     return lines
 
 
 def print_summary(
     diary_counts: MirrorCounts,
     para_counts: MirrorCounts,
+    retired_count: int,
     deleted_paths: list[str],
     prune: bool,
 ) -> None:
-    for line in build_summary_lines(diary_counts, para_counts, deleted_paths, prune):
+    for line in build_summary_lines(diary_counts, para_counts, retired_count, deleted_paths, prune):
         print(line)

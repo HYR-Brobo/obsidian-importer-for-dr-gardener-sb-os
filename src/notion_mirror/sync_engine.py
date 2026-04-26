@@ -153,7 +153,7 @@ class SyncEngine:
                 in_trash=False,
             )
             retired_page_ids: list[str] = []
-            if options.limit is None:
+            if options.limit is None and options.prune:
                 trashed_pages = self.notion_client.query_data_source_filtered(
                     spec.data_source_id,
                     filter_obj=self.build_incremental_filter(cursor, options.sync_started_at),
@@ -255,7 +255,15 @@ class SyncEngine:
             options,
             section_state,
         )
-        print(messages.QUERY_FOUND.format(count=len(pages)))
+        if options.prune:
+            print(
+                messages.QUERY_FOUND_WITH_DELETE.format(
+                    count=len(pages),
+                    retired_count=len(retired_page_ids),
+                )
+            )
+        else:
+            print(messages.QUERY_FOUND.format(count=len(pages)))
         return pages, retired_page_ids, changed_pages
 
     def query_para_snapshot(
@@ -278,7 +286,15 @@ class SyncEngine:
             all_pages[spec.key] = pages
             retired_page_ids[spec.key] = retired_ids
             changed_pages[spec.key] = section_changed
-            print(messages.QUERY_SECTION_TOTAL.format(count=len(pages)))
+            if options.prune:
+                print(
+                    messages.QUERY_SECTION_TOTAL_WITH_DELETE.format(
+                        count=len(pages),
+                        retired_count=len(retired_ids),
+                    )
+                )
+            else:
+                print(messages.QUERY_SECTION_TOTAL.format(count=len(pages)))
         return all_pages, retired_page_ids, changed_pages
 
     def merge_snapshot_section(

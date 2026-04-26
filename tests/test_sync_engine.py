@@ -456,6 +456,94 @@ class SyncEngineTests(unittest.TestCase):
         self.assertEqual(deleted_paths, ["notes/deleted-note.md"])
         self.assertFalse(note_path.exists())
 
+    def test_incremental_trash_queries_are_skipped_without_delete_option(self) -> None:
+        tmpdir = self.make_tempdir("incremental_trash_opt_in")
+        paths = make_paths(str(tmpdir))
+        note_dir = paths.mirror / "notes"
+        note_dir.mkdir(parents=True, exist_ok=True)
+        note_path = note_dir / "deleted-note.md"
+        note_path.write_text(
+            "---\nnotion_page_id: \"55555555-5555-5555-5555-555555555555\"\n---\n",
+            encoding="utf-8",
+        )
+
+        specs = {
+            "diary": SectionSpec(
+                key="diary",
+                label="Diary",
+                data_source_id="diary-data-source",
+                output_dir="diary",
+                renderer=dummy_renderer,
+                sort_by_date=True,
+                group="diary",
+            ),
+            "notes": SectionSpec(
+                key="notes",
+                label="Notes",
+                data_source_id="notes-data-source",
+                output_dir="notes",
+                renderer=dummy_renderer,
+            ),
+        }
+        page_id = "55555555555555555555555555555555"
+        trashed_page = {
+            "id": page_id,
+            "in_trash": True,
+            "last_edited_time": "2026-04-26T12:00:00Z",
+            "url": "https://www.notion.so/deleted-note",
+            "properties": {
+                "Title": {"title": [{"plain_text": "Deleted note", "annotations": {}}]},
+            },
+        }
+        client = FakeNotionClient(
+            changed_pages={"notes-data-source": []},
+            trashed_pages={"notes-data-source": [trashed_page]},
+        )
+        store = StateStore(paths, list(specs.keys()))
+        engine = SyncEngine(client, store, specs)
+
+        state = store.empty_state()
+        state["managed"]["notes"] = store.make_state_section(
+            pages={
+                page_id: {
+                    "page_id": page_id,
+                    "section": "notes",
+                    "path": "notes/deleted-note.md",
+                    "title": "Deleted note",
+                    "last_edited_time": "2026-04-25T00:00:00Z",
+                    "notion_url": "https://www.notion.so/deleted-note",
+                    "outgoing_refs": [],
+                }
+            },
+            known_paths=["notes/deleted-note.md"],
+            last_successful_sync_at="2026-04-25T00:00:00Z",
+        )
+
+        options = RunOptions(
+            overwrite=True,
+            incremental=True,
+            mode="Incremental Sync",
+            limit=None,
+            prune=False,
+            sync_started_at="2026-04-26T12:05:00Z",
+            window_days=1,
+        )
+        snapshot = engine.query_snapshot(options, state)
+
+        zero_counts: MirrorCounts = {"written": 0, "skipped": 0, "errors": 0}
+        deleted_paths = engine.sync_mirror_state(
+            snapshot,
+            state,
+            options,
+            zero_counts,
+            zero_counts.copy(),
+        )
+
+        self.assertEqual(snapshot.retired_page_ids["notes"], [])
+        self.assertEqual(client.query_counts.get("notes-data-source:trash", 0), 0)
+        self.assertEqual(deleted_paths, [])
+        self.assertTrue(note_path.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
