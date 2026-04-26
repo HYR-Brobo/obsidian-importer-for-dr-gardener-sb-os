@@ -75,7 +75,7 @@ class MirrorSnapshot:
 class SectionSpec:
     key: str
     label: str
-    db_id: str
+    data_source_id: str
     output_dir: str
     renderer: SectionRenderer
     sort_by_date: bool = False
@@ -89,6 +89,6 @@ class AppConfig:
     env_local_file: Path
     raw_vault: str
     notion_api_key: str
-    diary_db_id: str
-    database_ids: dict[str, str]
+    diary_data_source_id: str
+    data_source_ids: dict[str, str]
     paths: MirrorPaths

@@ -63,8 +63,8 @@ def load_config() -> AppConfig:
     load_project_env()
 
     notion_api_key = require_env("NOTION_API_KEY")
-    diary_db_id = require_env("NOTION_DIARY_DB_ID")
-    diarybooks_db_id = require_env("NOTION_DIARYBOOKS_DB_ID")
+    diary_data_source_id = require_env("NOTION_DIARY_DATA_SOURCE_ID")
+    diarybooks_data_source_id = require_env("NOTION_DIARYBOOKS_DATA_SOURCE_ID")
     raw_vault = require_env("OBSIDIAN_VAULT")
     vault = resolve_vault_path(raw_vault)
 
@@ -76,14 +76,14 @@ def load_config() -> AppConfig:
         state_file=vault / "mirror" / ".state.json",
     )
 
-    database_ids = {
-        "diarybooks": diarybooks_db_id,
-        "areas": require_env("NOTION_AREAS_DB_ID"),
-        "goals": require_env("NOTION_GOALS_DB_ID"),
-        "projects": require_env("NOTION_PROJECTS_DB_ID"),
-        "tasks": require_env("NOTION_TASKS_DB_ID"),
-        "notes": require_env("NOTION_NOTES_DB_ID"),
-        "books": require_env("NOTION_BOOKS_DB_ID"),
+    data_source_ids = {
+        "diarybooks": diarybooks_data_source_id,
+        "areas": require_env("NOTION_AREAS_DATA_SOURCE_ID"),
+        "goals": require_env("NOTION_GOALS_DATA_SOURCE_ID"),
+        "projects": require_env("NOTION_PROJECTS_DATA_SOURCE_ID"),
+        "tasks": require_env("NOTION_TASKS_DATA_SOURCE_ID"),
+        "notes": require_env("NOTION_NOTES_DATA_SOURCE_ID"),
+        "books": require_env("NOTION_BOOKS_DATA_SOURCE_ID"),
     }
 
     return AppConfig(
@@ -92,7 +92,7 @@ def load_config() -> AppConfig:
         env_local_file=ENV_LOCAL_FILE,
         raw_vault=raw_vault,
         notion_api_key=notion_api_key,
-        diary_db_id=diary_db_id,
-        database_ids=database_ids,
+        diary_data_source_id=diary_data_source_id,
+        data_source_ids=data_source_ids,
         paths=paths,
     )

@@ -21,7 +21,7 @@ class NotionClient:
         self,
         api_key: str,
         *,
-        notion_version: str = "2022-06-28",
+        notion_version: str = "2026-03-11",
         retry_attempts: int = NOTION_RETRY_ATTEMPTS,
         retry_backoff_seconds: float = NOTION_RETRY_BACKOFF_SECONDS,
     ) -> None:
@@ -106,33 +106,38 @@ class NotionClient:
 
         raise RuntimeError(f"{request_name} exhausted retries without a response")
 
-    def query_db(
+    def query_data_source(
         self,
-        db_id: str,
+        data_source_id: str,
         *,
         sort_by_date: bool = False,
         label: str = "",
         limit: int | None = None,
+        in_trash: bool | None = None,
+        live_only: bool = True,
     ) -> list[dict]:
         sorts = [{"property": "날짜", "direction": "descending"}] if sort_by_date else None
-        return self.query_db_filtered(
-            db_id,
+        return self.query_data_source_filtered(
+            data_source_id,
             sorts=sorts,
             label=label,
             limit=limit,
+            in_trash=in_trash,
+            live_only=live_only,
         )
 
-    def query_db_filtered(
+    def query_data_source_filtered(
         self,
-        db_id: str,
+        data_source_id: str,
         *,
         filter_obj: dict | None = None,
         sorts: list[dict] | None = None,
         label: str = "",
         limit: int | None = None,
         live_only: bool = True,
+        in_trash: bool | None = None,
     ) -> list[dict]:
-        url = f"https://api.notion.com/v1/databases/{db_id}/query"
+        url = f"https://api.notion.com/v1/data_sources/{data_source_id}/query"
         pages: list[dict] = []
         has_more = True
         cursor: str | None = None
@@ -142,6 +147,8 @@ class NotionClient:
                 body["sorts"] = sorts
             if filter_obj is not None:
                 body["filter"] = filter_obj
+            if in_trash is not None:
+                body["in_trash"] = in_trash
             if limit is not None:
                 remaining = limit - len(pages)
                 if remaining <= 0:
@@ -157,7 +164,7 @@ class NotionClient:
                 url,
                 json_body=body,
                 timeout=30,
-                request_name=f"{label or 'database'} query",
+                request_name=f"{label or 'data source'} query",
             )
             data = response.json()
             batch = data["results"]

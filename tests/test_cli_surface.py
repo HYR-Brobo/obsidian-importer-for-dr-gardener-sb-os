@@ -44,8 +44,8 @@ class CliSurfaceTests(unittest.TestCase):
             env_local_file=ROOT / ".env.local",
             raw_vault="/mnt/d/vault",
             notion_api_key="token",
-            diary_db_id="diary-db",
-            database_ids={},
+            diary_data_source_id="diary-data-source",
+            data_source_ids={},
             paths=paths,
         )
         options = RunOptions(

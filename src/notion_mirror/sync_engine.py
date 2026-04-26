@@ -144,23 +144,33 @@ class SyncEngine:
         )
         sorts = [{"property": "날짜", "direction": "descending"}] if spec.sort_by_date else None
         if cursor:
-            pages = self.notion_client.query_db_filtered(
-                spec.db_id,
+            live_pages = self.notion_client.query_data_source_filtered(
+                spec.data_source_id,
                 filter_obj=self.build_incremental_filter(cursor, options.sync_started_at),
                 sorts=sorts,
                 label=spec.label,
                 limit=options.limit,
-                live_only=False,
+                in_trash=False,
             )
+            retired_page_ids: list[str] = []
+            if options.limit is None:
+                trashed_pages = self.notion_client.query_data_source_filtered(
+                    spec.data_source_id,
+                    filter_obj=self.build_incremental_filter(cursor, options.sync_started_at),
+                    sorts=sorts,
+                    label=f"{spec.label} trash",
+                    in_trash=True,
+                    live_only=False,
+                )
+                retired_page_ids = self.collect_retired_page_ids(trashed_pages)
         else:
-            pages = self.notion_client.query_db(
-                spec.db_id,
+            live_pages = self.notion_client.query_data_source(
+                spec.data_source_id,
                 sort_by_date=spec.sort_by_date,
                 label=spec.label,
                 limit=options.limit,
             )
-        live_pages = [page for page in pages if is_live_page(page)]
-        retired_page_ids = self.collect_retired_page_ids(pages)
+            retired_page_ids = []
         changed_pages = self.state_store.build_managed_pages(spec.key, live_pages)
         return live_pages, retired_page_ids, changed_pages
 

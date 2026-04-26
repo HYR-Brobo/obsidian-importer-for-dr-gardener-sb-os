@@ -1,9 +1,9 @@
+import os
+import shutil
 import sys
 import unittest
-from pathlib import Path
-import shutil
-import os
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -11,7 +11,14 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from notion_mirror.models import LinkContext, MirrorCounts, MirrorPaths, MirrorSnapshot, RunOptions, SectionSpec
+from notion_mirror.models import (
+    LinkContext,
+    MirrorCounts,
+    MirrorPaths,
+    MirrorSnapshot,
+    RunOptions,
+    SectionSpec,
+)
 from notion_mirror.state_store import StateStore
 from notion_mirror.sync_engine import SyncEngine
 
@@ -21,30 +28,47 @@ def dummy_renderer(_page, _context):
 
 
 class FakeNotionClient:
-    def __init__(self, *, changed_pages=None, fetched_pages=None, query_sequences=None) -> None:
+    def __init__(
+        self,
+        *,
+        changed_pages=None,
+        trashed_pages=None,
+        fetched_pages=None,
+        query_sequences=None,
+        trashed_query_sequences=None,
+    ) -> None:
         self.changed_pages = changed_pages or {}
+        self.trashed_pages = trashed_pages or {}
         self.fetched_pages = fetched_pages or {}
         self.query_sequences = {
-            db_id: [list(batch) for batch in batches]
-            for db_id, batches in (query_sequences or {}).items()
+            data_source_id: [list(batch) for batch in batches]
+            for data_source_id, batches in (query_sequences or {}).items()
+        }
+        self.trashed_query_sequences = {
+            data_source_id: [list(batch) for batch in batches]
+            for data_source_id, batches in (trashed_query_sequences or {}).items()
         }
         self.query_counts: dict[str, int] = {}
 
-    def _next_pages(self, db_id):
-        sequence = self.query_sequences.get(db_id)
+    def _next_pages(self, data_source_id, *, in_trash: bool = False):
+        sequence_map = self.trashed_query_sequences if in_trash else self.query_sequences
+        fallback_map = self.trashed_pages if in_trash else self.changed_pages
+        counter_suffix = ":trash" if in_trash else ":live"
+        counter_key = f"{data_source_id}{counter_suffix}"
+        sequence = sequence_map.get(data_source_id)
         if not sequence:
-            return list(self.changed_pages.get(db_id, []))
-        current = self.query_counts.get(db_id, 0)
-        self.query_counts[db_id] = current + 1
+            return list(fallback_map.get(data_source_id, []))
+        current = self.query_counts.get(counter_key, 0)
+        self.query_counts[counter_key] = current + 1
         if current < len(sequence):
             return list(sequence[current])
         return list(sequence[-1])
 
-    def query_db(self, db_id, **_kwargs):
-        return self._next_pages(db_id)
+    def query_data_source(self, data_source_id, **_kwargs):
+        return self._next_pages(data_source_id, in_trash=bool(_kwargs.get("in_trash")))
 
-    def query_db_filtered(self, db_id, **_kwargs):
-        return self._next_pages(db_id)
+    def query_data_source_filtered(self, data_source_id, **_kwargs):
+        return self._next_pages(data_source_id, in_trash=bool(_kwargs.get("in_trash")))
 
     def get_page(self, page_id):
         return self.fetched_pages[page_id]
@@ -78,8 +102,8 @@ class SyncEngineTests(unittest.TestCase):
 
         spec = SectionSpec(
             key="diary",
-            label="일기",
-            db_id="diary-db",
+            label="Diary",
+            data_source_id="diary-data-source",
             output_dir="diary",
             renderer=dummy_renderer,
             sort_by_date=True,
@@ -105,7 +129,7 @@ class SyncEngineTests(unittest.TestCase):
         options = RunOptions(
             overwrite=True,
             incremental=True,
-            mode="증분 갱신",
+            mode="Incremental Sync",
             limit=None,
             prune=True,
             sync_started_at="2026-04-26T00:00:00Z",
@@ -134,8 +158,8 @@ class SyncEngineTests(unittest.TestCase):
         specs = {
             "diary": SectionSpec(
                 key="diary",
-                label="일기",
-                db_id="diary-db",
+                label="Diary",
+                data_source_id="diary-data-source",
                 output_dir="diary",
                 renderer=dummy_renderer,
                 sort_by_date=True,
@@ -143,15 +167,15 @@ class SyncEngineTests(unittest.TestCase):
             ),
             "projects": SectionSpec(
                 key="projects",
-                label="프로젝트",
-                db_id="projects-db",
+                label="Projects",
+                data_source_id="projects-data-source",
                 output_dir="projects",
                 renderer=dummy_renderer,
             ),
             "notes": SectionSpec(
                 key="notes",
-                label="노트",
-                db_id="notes-db",
+                label="Notes",
+                data_source_id="notes-data-source",
                 output_dir="notes",
                 renderer=dummy_renderer,
             ),
@@ -164,7 +188,7 @@ class SyncEngineTests(unittest.TestCase):
             "last_edited_time": "2026-04-26T00:00:00Z",
             "url": "https://www.notion.so/note",
             "properties": {
-                "제목": {"title": [{"plain_text": "변경된 노트", "annotations": {}}]},
+                "Title": {"title": [{"plain_text": "Changed note", "annotations": {}}]},
             },
         }
         project_page = {
@@ -172,12 +196,12 @@ class SyncEngineTests(unittest.TestCase):
             "last_edited_time": "2026-04-25T00:00:00Z",
             "url": "https://www.notion.so/project",
             "properties": {
-                "이름": {"title": [{"plain_text": "참조 프로젝트", "annotations": {}}]},
+                "Name": {"title": [{"plain_text": "Referring project", "annotations": {}}]},
             },
         }
         engine = SyncEngine(
             FakeNotionClient(
-                changed_pages={"notes-db": [changed_note_page]},
+                changed_pages={"notes-data-source": [changed_note_page]},
                 fetched_pages={project_id: project_page},
             ),
             store,
@@ -191,7 +215,7 @@ class SyncEngineTests(unittest.TestCase):
                     "page_id": project_id,
                     "section": "projects",
                     "path": "projects/project.md",
-                    "title": "참조 프로젝트",
+                    "title": "Referring project",
                     "last_edited_time": "2026-04-25T00:00:00Z",
                     "notion_url": "https://www.notion.so/project",
                     "outgoing_refs": [note_id],
@@ -206,7 +230,7 @@ class SyncEngineTests(unittest.TestCase):
                     "page_id": note_id,
                     "section": "notes",
                     "path": "notes/note.md",
-                    "title": "변경된 노트",
+                    "title": "Changed note",
                     "last_edited_time": "2026-04-24T00:00:00Z",
                     "notion_url": "https://www.notion.so/note",
                     "outgoing_refs": [],
@@ -220,7 +244,7 @@ class SyncEngineTests(unittest.TestCase):
             RunOptions(
                 overwrite=True,
                 incremental=True,
-                mode="증분 갱신",
+                mode="Incremental Sync",
                 limit=None,
                 prune=True,
                 sync_started_at="2026-04-26T12:00:00Z",
@@ -247,8 +271,8 @@ class SyncEngineTests(unittest.TestCase):
 
         spec = SectionSpec(
             key="notes",
-            label="노트",
-            db_id="notes-db",
+            label="Notes",
+            data_source_id="notes-data-source",
             output_dir="notes",
             renderer=dummy_renderer,
         )
@@ -264,8 +288,8 @@ class SyncEngineTests(unittest.TestCase):
         paths = make_paths(str(tmpdir))
         spec = SectionSpec(
             key="notes",
-            label="노트",
-            db_id="notes-db",
+            label="Notes",
+            data_source_id="notes-data-source",
             output_dir="notes",
             renderer=dummy_renderer,
         )
@@ -284,8 +308,8 @@ class SyncEngineTests(unittest.TestCase):
         paths = make_paths(str(tmpdir))
         diary_spec = SectionSpec(
             key="diary",
-            label="?쇨린",
-            db_id="diary-db",
+            label="Diary",
+            data_source_id="diary-data-source",
             output_dir="diary",
             renderer=dummy_renderer,
             sort_by_date=True,
@@ -293,8 +317,8 @@ class SyncEngineTests(unittest.TestCase):
         )
         note_spec = SectionSpec(
             key="notes",
-            label="?명듃",
-            db_id="notes-db",
+            label="Notes",
+            data_source_id="notes-data-source",
             output_dir="notes",
             renderer=dummy_renderer,
         )
@@ -303,12 +327,12 @@ class SyncEngineTests(unittest.TestCase):
             "last_edited_time": "2026-04-26T12:00:00Z",
             "url": "https://www.notion.so/note",
             "properties": {
-                "?쒕ぉ": {"title": [{"plain_text": "諛붾줈 諛섏쁺?섎뒗 ?명듃", "annotations": {}}]},
+                "Title": {"title": [{"plain_text": "Settled note", "annotations": {}}]},
             },
         }
         client = FakeNotionClient(
             query_sequences={
-                "notes-db": [
+                "notes-data-source": [
                     [],
                     [page],
                     [page],
@@ -322,7 +346,7 @@ class SyncEngineTests(unittest.TestCase):
         options = RunOptions(
             overwrite=True,
             incremental=True,
-            mode="利앸텇 媛깆떊",
+            mode="Incremental Sync",
             limit=None,
             prune=True,
             sync_started_at="2026-04-26T12:05:00Z",
@@ -333,7 +357,104 @@ class SyncEngineTests(unittest.TestCase):
             snapshot = engine.query_snapshot(options, state)
 
         self.assertEqual([entry["id"] for entry in snapshot.para_pages["notes"]], [page["id"]])
-        self.assertGreaterEqual(client.query_counts.get("notes-db", 0), 2)
+        self.assertGreaterEqual(client.query_counts.get("notes-data-source:live", 0), 2)
+
+    def test_incremental_trashed_pages_are_retired_and_pruned(self) -> None:
+        tmpdir = self.make_tempdir("incremental_trash")
+        paths = make_paths(str(tmpdir))
+        note_dir = paths.mirror / "notes"
+        note_dir.mkdir(parents=True, exist_ok=True)
+        note_path = note_dir / "deleted-note.md"
+        note_path.write_text(
+            "---\nnotion_page_id: \"44444444-4444-4444-4444-444444444444\"\n---\n",
+            encoding="utf-8",
+        )
+
+        specs = {
+            "diary": SectionSpec(
+                key="diary",
+                label="Diary",
+                data_source_id="diary-data-source",
+                output_dir="diary",
+                renderer=dummy_renderer,
+                sort_by_date=True,
+                group="diary",
+            ),
+            "notes": SectionSpec(
+                key="notes",
+                label="Notes",
+                data_source_id="notes-data-source",
+                output_dir="notes",
+                renderer=dummy_renderer,
+            ),
+        }
+        deleted_page_id = "44444444444444444444444444444444"
+        trashed_page = {
+            "id": deleted_page_id,
+            "in_trash": True,
+            "last_edited_time": "2026-04-26T12:00:00Z",
+            "url": "https://www.notion.so/deleted-note",
+            "properties": {
+                "Title": {"title": [{"plain_text": "Deleted note", "annotations": {}}]},
+            },
+        }
+        client = FakeNotionClient(
+            changed_pages={"notes-data-source": []},
+            trashed_pages={"notes-data-source": [trashed_page]},
+        )
+        store = StateStore(paths, list(specs.keys()))
+        engine = SyncEngine(client, store, specs)
+
+        state = store.empty_state()
+        state["managed"]["notes"] = store.make_state_section(
+            pages={
+                deleted_page_id: {
+                    "page_id": deleted_page_id,
+                    "section": "notes",
+                    "path": "notes/deleted-note.md",
+                    "title": "Deleted note",
+                    "last_edited_time": "2026-04-25T00:00:00Z",
+                    "notion_url": "https://www.notion.so/deleted-note",
+                    "outgoing_refs": [],
+                }
+            },
+            known_paths=["notes/deleted-note.md"],
+            last_successful_sync_at="2026-04-25T00:00:00Z",
+        )
+
+        snapshot = engine.query_snapshot(
+            RunOptions(
+                overwrite=True,
+                incremental=True,
+                mode="Incremental Sync",
+                limit=None,
+                prune=True,
+                sync_started_at="2026-04-26T12:05:00Z",
+                window_days=1,
+            ),
+            state,
+        )
+
+        zero_counts: MirrorCounts = {"written": 0, "skipped": 0, "errors": 0}
+        deleted_paths = engine.sync_mirror_state(
+            snapshot,
+            state,
+            RunOptions(
+                overwrite=True,
+                incremental=True,
+                mode="Incremental Sync",
+                limit=None,
+                prune=True,
+                sync_started_at="2026-04-26T12:05:00Z",
+                window_days=1,
+            ),
+            zero_counts,
+            zero_counts.copy(),
+        )
+
+        self.assertEqual(snapshot.retired_page_ids["notes"], [deleted_page_id])
+        self.assertEqual(deleted_paths, ["notes/deleted-note.md"])
+        self.assertFalse(note_path.exists())
 
 
 if __name__ == "__main__":
