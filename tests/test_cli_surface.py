@@ -27,7 +27,7 @@ class CliSurfaceTests(unittest.TestCase):
         self.assertEqual(help_text, expected)
 
     def test_default_and_dynamic_window_options_are_preserved(self) -> None:
-        self.assertEqual(parse_args([]).window_days, 3)
+        self.assertIsNone(parse_args([]).window_days)
         self.assertEqual(parse_args(["--9day"]).window_days, 9)
 
     def test_run_header_lines_keep_existing_korean_surface(self) -> None:

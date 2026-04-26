@@ -36,7 +36,7 @@ class RunOptions:
     limit: int | None
     prune: bool
     sync_started_at: str
-    window_days: int
+    window_days: int | None
     show_prune_notice: bool = False
 
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 from datetime import datetime, timedelta, timezone
+import time
 
 from notion_mirror import messages
 from notion_mirror.link_index import build_link_context, get_page_id, normalize_notion_page_id
@@ -9,7 +10,9 @@ from notion_mirror.models import MirrorCounts, MirrorSnapshot, RunOptions, Secti
 from notion_mirror.notion_client import NotionClient, is_live_page
 from notion_mirror.state_store import StateStore
 
-SYNC_OVERLAP_SECONDS = 60
+SYNC_OVERLAP_SECONDS = 600
+SYNC_SETTLE_ATTEMPTS = 3
+SYNC_SETTLE_DELAY_SECONDS = 2.0
 
 
 def to_iso_z(value: datetime) -> str:
@@ -60,25 +63,24 @@ class SyncEngine:
 
     def get_section_cursor(
         self,
+        section: str,
         section_state: dict,
         minimum_window_start: str | None = None,
     ) -> str | None:
-        if not section_state.get("pages") and not section_state.get("known_paths"):
-            return None
+        parsed_window = parse_iso_datetime(minimum_window_start)
+        if parsed_window is not None:
+            return to_iso_z(parsed_window)
 
-        candidates: list[datetime] = []
+        local_cursor = self.state_store.get_latest_local_managed_timestamp(section)
+        if local_cursor is not None:
+            return to_iso_z(local_cursor - timedelta(seconds=SYNC_OVERLAP_SECONDS))
+
         raw_cursor = section_state.get("last_successful_sync_at")
         parsed_cursor = parse_iso_datetime(raw_cursor)
         if parsed_cursor is not None:
-            candidates.append(parsed_cursor - timedelta(seconds=SYNC_OVERLAP_SECONDS))
+            return to_iso_z(parsed_cursor - timedelta(seconds=SYNC_OVERLAP_SECONDS))
 
-        parsed_window = parse_iso_datetime(minimum_window_start)
-        if parsed_window is not None:
-            candidates.append(parsed_window)
-
-        if not candidates:
-            return None
-        return to_iso_z(min(candidates))
+        return None
 
     def collect_retired_page_ids(self, pages: list[dict]) -> list[str]:
         return [
@@ -132,11 +134,11 @@ class SyncEngine:
         section_state: dict,
     ) -> tuple[list[dict], list[str], StatePageMap]:
         minimum_window_start = None
-        if options.incremental:
+        if options.incremental and options.window_days is not None:
             sync_started = parse_iso_datetime(options.sync_started_at) or datetime.now(timezone.utc)
             minimum_window_start = to_iso_z(sync_started - timedelta(days=options.window_days))
         cursor = (
-            self.get_section_cursor(section_state, minimum_window_start)
+            self.get_section_cursor(spec.key, section_state, minimum_window_start)
             if options.incremental
             else None
         )
@@ -161,6 +163,74 @@ class SyncEngine:
         retired_page_ids = self.collect_retired_page_ids(pages)
         changed_pages = self.state_store.build_managed_pages(spec.key, live_pages)
         return live_pages, retired_page_ids, changed_pages
+
+    def should_run_settle_passes(self, options: RunOptions) -> bool:
+        return options.incremental and options.limit is None and SYNC_SETTLE_ATTEMPTS > 1
+
+    def merge_incremental_section_results(
+        self,
+        pages: list[dict],
+        retired_page_ids: list[str],
+        new_pages: list[dict],
+        new_retired_page_ids: list[str],
+    ) -> tuple[list[dict], list[str]]:
+        live_by_id: dict[str, dict] = {}
+        for page in pages:
+            page_id = get_page_id(page)
+            if page_id:
+                live_by_id[page_id] = page
+
+        retired_ids = set(retired_page_ids)
+
+        for page in new_pages:
+            page_id = get_page_id(page)
+            if not page_id:
+                continue
+            live_by_id[page_id] = page
+            retired_ids.discard(page_id)
+
+        for page_id in new_retired_page_ids:
+            retired_ids.add(page_id)
+            live_by_id.pop(page_id, None)
+
+        return list(live_by_id.values()), sorted(retired_ids)
+
+    def run_incremental_settle_passes(
+        self,
+        options: RunOptions,
+        state: dict,
+        queried_pages: dict[str, list[dict]],
+        retired_page_ids: dict[str, list[str]],
+    ) -> tuple[dict[str, list[dict]], dict[str, list[str]]]:
+        settled_pages = {section: list(queried_pages.get(section, [])) for section in self.sections}
+        settled_retired = {
+            section: list(retired_page_ids.get(section, []))
+            for section in self.sections
+        }
+
+        for _attempt in range(1, SYNC_SETTLE_ATTEMPTS):
+            time.sleep(SYNC_SETTLE_DELAY_SECONDS)
+            for section in self.sections:
+                spec = self.specs[section]
+                section_state = state["managed"].get(
+                    section,
+                    self.state_store.make_state_section(),
+                )
+                retry_pages, retry_retired, _retry_changed = self.query_section_pages(
+                    spec,
+                    options,
+                    section_state,
+                )
+                merged_pages, merged_retired = self.merge_incremental_section_results(
+                    settled_pages.get(section, []),
+                    settled_retired.get(section, []),
+                    retry_pages,
+                    retry_retired,
+                )
+                settled_pages[section] = merged_pages
+                settled_retired[section] = merged_retired
+
+        return settled_pages, settled_retired
 
     def query_diary_snapshot(
         self,
@@ -208,7 +278,7 @@ class SyncEngine:
         retired_page_ids: list[str],
         incremental: bool,
     ) -> StatePageMap:
-        if not incremental or self.get_section_cursor(section_state) is None:
+        if not incremental:
             return changed_pages
 
         return self.state_store.merge_managed_pages(
@@ -229,18 +299,30 @@ class SyncEngine:
             for section in self.sections
         }
 
-        diary_pages, diary_retired, diary_changed = self.query_diary_snapshot(
+        diary_pages, diary_retired, _diary_changed = self.query_diary_snapshot(
             options,
             state["managed"].get("diary", self.state_store.make_state_section()),
         )
 
         print()
 
-        para_pages, para_retired, para_changed = self.query_para_snapshot(options, state)
+        para_pages, para_retired, _para_changed = self.query_para_snapshot(options, state)
         retired_page_ids = {"diary": diary_retired, **para_retired}
 
         queried_pages = {"diary": diary_pages, **para_pages}
-        queried_changed_pages = {"diary": diary_changed, **para_changed}
+
+        if self.should_run_settle_passes(options):
+            queried_pages, retired_page_ids = self.run_incremental_settle_passes(
+                options,
+                state,
+                queried_pages,
+                retired_page_ids,
+            )
+
+        queried_changed_pages = {
+            section: self.state_store.build_managed_pages(section, queried_pages.get(section, []))
+            for section in self.sections
+        }
 
         render_pages = queried_pages
         managed_pages: dict[str, StatePageMap] = {}

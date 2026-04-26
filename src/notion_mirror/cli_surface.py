@@ -8,8 +8,6 @@ from pathlib import Path
 from notion_mirror import messages
 from notion_mirror.models import AppConfig, MirrorCounts, RunOptions
 
-DEFAULT_INCREMENTAL_WINDOW_DAYS = 3
-
 
 def build_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -50,7 +48,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     elif dynamic_window_days is not None:
         args.window_days = dynamic_window_days
     else:
-        args.window_days = DEFAULT_INCREMENTAL_WINDOW_DAYS
+        args.window_days = None
 
     return args
 
@@ -63,6 +61,8 @@ def build_run_options(args: argparse.Namespace) -> RunOptions:
     prune = limit is None
     if args.test:
         mode += messages.MODE_TEST_SUFFIX.format(limit=limit)
+    elif args.window_days is None:
+        mode += messages.MODE_INCREMENTAL_AUTO_SUFFIX
     else:
         mode += messages.MODE_INCREMENTAL_SUFFIX.format(window_days=args.window_days)
     sync_started_at = (

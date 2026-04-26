@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 
@@ -186,6 +187,18 @@ class StateStore:
             for file in section_dir.glob("*.md")
             if self.is_managed_markdown_file(file)
         )
+
+    def get_latest_local_managed_timestamp(self, section: str) -> datetime | None:
+        latest: datetime | None = None
+        for rel_path in self.discover_local_managed_paths(section):
+            target = self.paths.mirror / Path(rel_path)
+            try:
+                modified_at = datetime.fromtimestamp(target.stat().st_mtime, tz=timezone.utc)
+            except OSError:
+                continue
+            if latest is None or modified_at > latest:
+                latest = modified_at
+        return latest
 
     def prepare_state_section(
         self,

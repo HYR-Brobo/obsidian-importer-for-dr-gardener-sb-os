@@ -16,6 +16,7 @@ MODE_INCREMENTAL = "증분 갱신"
 MODE_FULL = "전체 덮어쓰기"
 MODE_TEST_SUFFIX = " [DB별 {limit}개]"
 MODE_INCREMENTAL_SUFFIX = " [최근 {window_days}일 + 삭제 자동 동기화]"
+MODE_INCREMENTAL_AUTO_SUFFIX = " [로컬 mirror 최신 수정 기준 자동 + 삭제 자동 동기화]"
 
 RUN_HEADER_SETTINGS_FILE = "설정 파일: {path}"
 RUN_HEADER_VAULT_RAW = "Vault 설정값: {value}"
