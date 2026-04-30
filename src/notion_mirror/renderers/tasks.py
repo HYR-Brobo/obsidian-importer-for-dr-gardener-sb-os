@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from notion_mirror.link_index import get_page_id
+from notion_mirror.markdown_renderer import render_page_body
 from notion_mirror.models import RenderContext, RenderedPage
 from notion_mirror.renderers.common import RELATED_NOTE_RELATION_PROPERTIES, finalize_rendered_page, fmt_list
 from notion_mirror.renderers.common import get_date, get_select, get_title, resolve_page_relations
@@ -17,6 +18,7 @@ def render_task(page: dict, context: RenderContext) -> RenderedPage:
     reference_ids: set[str] = set()
     projects = resolve_page_relations(page, "프로젝트", context, reference_ids=reference_ids)
     notes = resolve_page_relations(page, RELATED_NOTE_RELATION_PROPERTIES, context, reference_ids=reference_ids)
+    body = render_page_body(page, context, reference_ids=reference_ids)
     display_title = f"~~{title}~~" if done else title
     filename = build_filename(title, get_page_id(page), date)
     frontmatter = build_frontmatter(
@@ -49,4 +51,6 @@ def render_task(page: dict, context: RenderContext) -> RenderedPage:
 
 {fmt_list(notes)}
 """
+    if body:
+        content += f"\n## 내용\n\n{body}\n"
     return finalize_rendered_page(filename, content, reference_ids)
