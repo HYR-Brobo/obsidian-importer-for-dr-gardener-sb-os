@@ -252,3 +252,30 @@ class NotionClient:
 
         self.relation_property_cache[cache_key] = relations
         return relations
+
+    def get_page_markdown(self, page_id: str) -> str:
+        """Fetch page content as Enhanced Markdown using Notion Markdown Content API."""
+        from notion_mirror.link_index import normalize_notion_page_id
+
+        normalized_page_id = normalize_notion_page_id(page_id) or page_id
+        url = f"https://api.notion.com/v1/blocks/{normalized_page_id}/markdown"
+        response = self.notion_request(
+            "GET",
+            url,
+            timeout=30,
+            request_name=f"page markdown {normalized_page_id}",
+        )
+        data = response.json()
+        markdown = data.get("markdown", "")
+        truncated = data.get("truncated", False)
+
+        if truncated:
+            unknown_block_ids = data.get("unknown_block_ids", [])
+            if unknown_block_ids:
+                print(
+                    f"Warning: Page {normalized_page_id} was truncated. "
+                    f"Unknown block IDs: {len(unknown_block_ids)}",
+                    file=sys.stderr,
+                )
+
+        return markdown

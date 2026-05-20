@@ -153,6 +153,7 @@ def run_fetch(options: RunOptions) -> None:
         link_context=snapshot.link_context,
         block_children_provider=notion_client.get_blocks,
         relation_property_provider=notion_client.get_relation_property_items,
+        markdown_provider=notion_client.get_page_markdown,
     )
 
     diary_counts = write_diary_pages(

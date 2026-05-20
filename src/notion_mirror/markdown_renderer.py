@@ -197,6 +197,14 @@ def render_page_body(
     reference_ids: set[str] | None = None,
 ) -> str:
     try:
+        if context.markdown_provider is not None:
+            enhanced_md = context.markdown_provider(page["id"])
+            return enhanced_markdown_to_obsidian(
+                enhanced_md,
+                link_context=context.link_context,
+                reference_ids=reference_ids,
+            )
+
         return blocks_to_markdown(
             context.block_children_provider(page["id"]),
             context,
@@ -214,3 +222,106 @@ def render_page_body(
             )
             return ""
         raise
+
+
+def enhanced_markdown_to_obsidian(
+    markdown: str,
+    link_context: LinkContext | None = None,
+    reference_ids: set[str] | None = None,
+) -> str:
+    """Convert Enhanced Markdown (Notion-flavored) to Obsidian-compatible markdown.
+
+    Handles:
+    - Callout blocks (::: callout -> > emoji)
+    - Columns (<columns> tags -> plain text)
+    - Toggles (<details> tags -> keep as-is or expand)
+    - Internal Notion links -> Obsidian links
+    """
+    import re
+
+    lines = markdown.split("\n")
+    result: list[str] = []
+    in_columns = False
+    in_callout = False
+    callout_emoji = "💡"
+
+    for line in lines:
+        if line.startswith(":::")  and "callout" in line:
+            in_callout = True
+            match = re.search(r'icon="([^"]*)"', line)
+            callout_emoji = match.group(1) if match else "💡"
+            continue
+
+        if line.startswith(":::") and in_callout:
+            in_callout = False
+            continue
+
+        if "<columns>" in line or "<column>" in line:
+            in_columns = True
+            continue
+
+        if "</columns>" in line or "</column>" in line:
+            in_columns = False
+            continue
+
+        if line.startswith("<details>") or line.startswith("<summary>"):
+            result.append(line)
+            continue
+
+        if "</details>" in line or "</summary>" in line:
+            result.append(line)
+            continue
+
+        if in_callout:
+            if line.strip():
+                result.append(f"> {callout_emoji} {line}")
+            else:
+                result.append("")
+            continue
+
+        if in_columns:
+            if line.strip():
+                result.append(line)
+            continue
+
+        result.append(line)
+
+    output = "\n".join(result)
+
+    output = _apply_obsidian_link_conversion(
+        output,
+        link_context=link_context,
+        reference_ids=reference_ids,
+    )
+
+    return output.strip()
+
+
+def _apply_obsidian_link_conversion(
+    markdown: str,
+    link_context: LinkContext | None = None,
+    reference_ids: set[str] | None = None,
+) -> str:
+    """Convert Notion page mentions/links in markdown to Obsidian links."""
+    import re
+
+    def replace_link(match):
+        page_id = match.group(1)
+        link_text = match.group(2)
+
+        if reference_ids is not None:
+            reference_ids.add(page_id)
+
+        obsidian_link = resolve_obsidian_page_link(link_text, page_id, link_context)
+        if obsidian_link is not None:
+            return obsidian_link
+
+        return match.group(0)
+
+    markdown = re.sub(
+        r'<mention type="page" id="([^"]+)">([^<]+)</mention>',
+        replace_link,
+        markdown,
+    )
+
+    return markdown
