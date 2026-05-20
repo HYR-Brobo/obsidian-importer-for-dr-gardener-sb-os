@@ -220,6 +220,22 @@ class EnhancedMarkdownToObsidianTests(unittest.TestCase):
         self.assertEqual(result, "내 데이터베이스")
         self.assertNotIn("<mention", result)
 
+    def test_columns_block_flattened_with_separator(self) -> None:
+        md = "<columns>\n<column>\n# 1주차\n내용A\n</column>\n<column>\n# 2주차\n내용B\n</column>\n</columns>"
+        result = enhanced_markdown_to_obsidian(md)
+        self.assertIn("# 1주차", result)
+        self.assertIn("# 2주차", result)
+        self.assertIn("---", result)
+        self.assertNotIn("<columns>", result)
+        self.assertNotIn("<column>", result)
+
+    def test_columns_single_column_no_separator(self) -> None:
+        md = "<columns>\n<column>\n내용\n</column>\n</columns>"
+        result = enhanced_markdown_to_obsidian(md)
+        self.assertIn("내용", result)
+        self.assertNotIn("---", result)
+        self.assertNotIn("<columns>", result)
+
     def test_page_mention_in_markdown_still_resolves_to_wikilink(self) -> None:
         page_id = normalize_notion_page_id("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
         link_context = make_link_context(local={page_id: "notes/target"})

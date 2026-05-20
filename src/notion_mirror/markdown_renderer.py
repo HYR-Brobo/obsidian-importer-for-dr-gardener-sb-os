@@ -110,6 +110,9 @@ def enhanced_markdown_to_obsidian(
         markdown,
     )
 
+    # columns 블록 → 수평 구분선으로 순차 배치
+    markdown = _convert_columns(markdown)
+
     # bookmark / file / pdf 블록 → 마크다운 링크
     markdown = _convert_linked_blocks(markdown)
 
@@ -148,6 +151,16 @@ def enhanced_markdown_to_obsidian(
     output = _apply_obsidian_link_conversion(output, link_context=link_context, reference_ids=reference_ids)
 
     return output.strip()
+
+
+def _convert_columns(markdown: str) -> str:
+    def columns_to_md(match: re.Match) -> str:
+        body = match.group(1)
+        cols = re.findall(r'<column>(.*?)</column>', body, re.DOTALL)
+        parts = [col.strip() for col in cols if col.strip()]
+        return "\n\n---\n\n".join(parts)
+
+    return re.sub(r'<columns>(.*?)</columns>', columns_to_md, markdown, flags=re.DOTALL)
 
 
 def _convert_linked_blocks(markdown: str) -> str:
