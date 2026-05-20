@@ -258,7 +258,7 @@ class NotionClient:
         from notion_mirror.link_index import normalize_notion_page_id
 
         normalized_page_id = normalize_notion_page_id(page_id) or page_id
-        url = f"https://api.notion.com/v1/blocks/{normalized_page_id}/markdown"
+        url = f"https://api.notion.com/v1/pages/{normalized_page_id}/markdown"
         response = self.notion_request(
             "GET",
             url,
