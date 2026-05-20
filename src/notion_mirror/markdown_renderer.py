@@ -88,7 +88,6 @@ def enhanced_markdown_to_obsidian(
     expand_toggles: bool = False,
     reference_ids: set[str] | None = None,
 ) -> str:
-    """Convert Enhanced Markdown (Notion-flavored) to Obsidian-compatible markdown."""
     # 인라인 태그 제거
     markdown = re.sub(r'<empty-block\s*/?>', '\n', markdown)
     markdown = re.sub(r'<unknown[^>]*/>', '', markdown)
@@ -243,7 +242,7 @@ def _convert_html_tables(markdown: str) -> str:
 
 
 def _expand_toggles(markdown: str) -> str:
-    """<details><summary>제목</summary>내용</details> → ## 제목\n내용"""
+    # <details><summary>제목</summary>내용</details> → ## 제목\n내용
     def replace_toggle(m: re.Match) -> str:
         title = m.group(1).strip()
         body = m.group(2).strip()
@@ -262,7 +261,6 @@ def _apply_obsidian_link_conversion(
     link_context: LinkContext | None = None,
     reference_ids: set[str] | None = None,
 ) -> str:
-    """Convert Notion page mention tags in markdown text to Obsidian wikilinks."""
     def replace_link_with_text(match: re.Match) -> str:
         page_id = match.group(1)
         link_text = match.group(2)

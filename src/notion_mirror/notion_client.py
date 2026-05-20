@@ -232,7 +232,6 @@ class NotionClient:
         return relations
 
     def get_page_markdown(self, page_id: str) -> str:
-        """Fetch page content as Enhanced Markdown using Notion Markdown Content API."""
         from notion_mirror.link_index import normalize_notion_page_id
 
         normalized_page_id = normalize_notion_page_id(page_id) or page_id

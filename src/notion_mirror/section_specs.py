@@ -74,9 +74,5 @@ def build_section_specs(config: AppConfig) -> dict[str, SectionSpec]:
     }
 
 
-def managed_sections(specs: dict[str, SectionSpec]) -> list[str]:
-    return list(specs.keys())
-
-
 def para_section_specs(specs: dict[str, SectionSpec]) -> list[SectionSpec]:
     return [spec for spec in specs.values() if spec.group == "para"]

@@ -179,27 +179,27 @@ class SyncEngine:
 
     def merge_incremental_section_results(
         self,
-        pages: list[dict],
-        retired_page_ids: list[str],
-        new_pages: list[dict],
-        new_retired_page_ids: list[str],
+        base_pages: list[dict],
+        base_retired_ids: list[str],
+        incoming_pages: list[dict],
+        incoming_retired_ids: list[str],
     ) -> tuple[list[dict], list[str]]:
         live_by_id: dict[str, dict] = {}
-        for page in pages:
+        for page in base_pages:
             page_id = get_page_id(page)
             if page_id:
                 live_by_id[page_id] = page
 
-        retired_ids = set(retired_page_ids)
+        retired_ids = set(base_retired_ids)
 
-        for page in new_pages:
+        for page in incoming_pages:
             page_id = get_page_id(page)
             if not page_id:
                 continue
             live_by_id[page_id] = page
             retired_ids.discard(page_id)
 
-        for page_id in new_retired_page_ids:
+        for page_id in incoming_retired_ids:
             retired_ids.add(page_id)
             live_by_id.pop(page_id, None)
 
@@ -313,8 +313,8 @@ class SyncEngine:
             retired_page_ids,
         )
 
-    def query_snapshot(self, options: RunOptions, state: dict) -> MirrorSnapshot:
-        previous_managed_pages = {
+    def _extract_previous_managed_pages(self, state: dict) -> dict[str, StatePageMap]:
+        return {
             section: {
                 page_id: self.state_store.normalize_state_page_entry(section, page_id, entry)
                 for page_id, entry in state["managed"].get(
@@ -325,6 +325,52 @@ class SyncEngine:
             for section in self.sections
         }
 
+    def _resolve_incremental_state(
+        self,
+        queried_pages: dict[str, list[dict]],
+        queried_changed_pages: dict[str, StatePageMap],
+        retired_page_ids: dict[str, list[str]],
+        previous_managed_pages: dict[str, StatePageMap],
+    ) -> tuple[dict[str, list[dict]], dict[str, StatePageMap]]:
+        # 변경·삭제된 페이지 ID를 수집해 역참조(referrer) 탐색 대상 결정
+        changed_or_retired_ids: set[str] = set()
+        for section in self.sections:
+            changed_or_retired_ids.update(queried_changed_pages.get(section, {}).keys())
+            changed_or_retired_ids.update(retired_page_ids.get(section, []))
+
+        reverse_refs = self.state_store.build_reverse_reference_index(previous_managed_pages)
+        page_catalog = self.state_store.build_page_catalog(previous_managed_pages)
+
+        # 이번 조회에서 아직 가져오지 않은 referrer만 별도 fetch
+        referrer_page_ids: set[str] = set()
+        for page_id in changed_or_retired_ids:
+            referrer_page_ids.update(reverse_refs.get(page_id, set()))
+        already_queried_ids = {
+            get_page_id(page)
+            for section in self.sections
+            for page in queried_pages.get(section, [])
+        }
+        referrer_page_ids -= already_queried_ids
+
+        if referrer_page_ids:
+            print(messages.QUERY_REFERRERS.format(count=len(referrer_page_ids)), flush=True)
+
+        fetched_referrers = self.fetch_pages_by_id(referrer_page_ids, page_catalog)
+        render_pages = self.build_render_targets(queried_pages, fetched_referrers)
+
+        managed_pages: dict[str, StatePageMap] = {
+            section: self.state_store.merge_managed_pages(
+                previous_managed_pages.get(section, {}),
+                self.state_store.build_managed_pages(section, render_pages.get(section, [])),
+                retired_page_ids.get(section, []),
+            )
+            for section in self.sections
+        }
+        return render_pages, managed_pages
+
+    def query_snapshot(self, options: RunOptions, state: dict) -> MirrorSnapshot:
+        previous_managed_pages = self._extract_previous_managed_pages(state)
+
         diary_pages, diary_retired, _diary_changed = self.query_diary_snapshot(
             options,
             state["managed"].get("diary", self.state_store.make_state_section()),
@@ -334,7 +380,6 @@ class SyncEngine:
 
         para_pages, para_retired, _para_changed = self.query_para_snapshot(options, state)
         retired_page_ids = {"diary": diary_retired, **para_retired}
-
         queried_pages = {"diary": diary_pages, **para_pages}
 
         if self.should_run_settle_passes(options):
@@ -350,48 +395,24 @@ class SyncEngine:
             for section in self.sections
         }
 
-        render_pages = queried_pages
-        managed_pages: dict[str, StatePageMap] = {}
-
         if options.incremental:
-            changed_or_retired_ids: set[str] = set()
-            for section in self.sections:
-                changed_or_retired_ids.update(queried_changed_pages.get(section, {}).keys())
-                changed_or_retired_ids.update(retired_page_ids.get(section, []))
-
-            reverse_refs = self.state_store.build_reverse_reference_index(previous_managed_pages)
-            page_catalog = self.state_store.build_page_catalog(previous_managed_pages)
-            referrer_page_ids: set[str] = set()
-            for page_id in changed_or_retired_ids:
-                referrer_page_ids.update(reverse_refs.get(page_id, set()))
-
-            already_queried_ids = {
-                get_page_id(page)
-                for section in self.sections
-                for page in queried_pages.get(section, [])
-            }
-            referrer_page_ids -= already_queried_ids
-
-            if referrer_page_ids:
-                print(messages.QUERY_REFERRERS.format(count=len(referrer_page_ids)), flush=True)
-
-            fetched_referrers = self.fetch_pages_by_id(referrer_page_ids, page_catalog)
-            render_pages = self.build_render_targets(queried_pages, fetched_referrers)
-
-            for section in self.sections:
-                managed_pages[section] = self.state_store.merge_managed_pages(
-                    previous_managed_pages.get(section, {}),
-                    self.state_store.build_managed_pages(section, render_pages.get(section, [])),
-                    retired_page_ids.get(section, []),
-                )
+            render_pages, managed_pages = self._resolve_incremental_state(
+                queried_pages,
+                queried_changed_pages,
+                retired_page_ids,
+                previous_managed_pages,
+            )
         else:
-            for section in self.sections:
-                managed_pages[section] = self.merge_snapshot_section(
+            render_pages = queried_pages
+            managed_pages = {
+                section: self.merge_snapshot_section(
                     state["managed"].get(section, self.state_store.make_state_section()),
                     queried_changed_pages.get(section, {}),
                     retired_page_ids.get(section, []),
                     options.incremental,
                 )
+                for section in self.sections
+            }
 
         link_context = build_link_context(self.state_store.paths, managed_pages)
 

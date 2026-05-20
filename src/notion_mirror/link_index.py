@@ -150,7 +150,6 @@ def build_link_context(
 
 
 def _alias_from_target(target: str) -> str:
-    """Derive a human-readable alias from a vault link target path."""
     stem = Path(target).name
     stem = re.sub(r"-{1,2}[0-9a-f]{8}$", "", stem)
     return stem.replace("-", " ").strip()
