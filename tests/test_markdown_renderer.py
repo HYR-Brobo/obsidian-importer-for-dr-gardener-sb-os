@@ -123,6 +123,113 @@ class EnhancedMarkdownToObsidianTests(unittest.TestCase):
         result = enhanced_markdown_to_obsidian(md, expand_toggles=False)
         self.assertIn("<details>", result)
 
+    def test_video_tag_converted_to_embed_link(self) -> None:
+        url = "https://www.youtube.com/watch?v=rnGzdSWGhro"
+        result = enhanced_markdown_to_obsidian(f'<video src="{url}"></video>')
+        self.assertEqual(result, f"![]({url})")
+        self.assertNotIn("<video", result)
+
+    def test_video_self_closing_tag_converted(self) -> None:
+        url = "https://www.youtube.com/watch?v=rnGzdSWGhro"
+        result = enhanced_markdown_to_obsidian(f'<video src="{url}"/>')
+        self.assertEqual(result, f"![]({url})")
+        self.assertNotIn("<video", result)
+
+    def test_html_table_with_header_row_converted(self) -> None:
+        md = '<table header-row="true">\n<tr>\n<td>이름</td>\n<td>나이</td>\n</tr>\n<tr>\n<td>홍길동</td>\n<td>30</td>\n</tr>\n</table>'
+        result = enhanced_markdown_to_obsidian(md)
+        self.assertIn("| 이름 | 나이 |", result)
+        self.assertIn("| --- | --- |", result)
+        self.assertIn("| 홍길동 | 30 |", result)
+        self.assertNotIn("<table", result)
+
+    def test_html_table_without_header_row_has_no_separator(self) -> None:
+        md = "<table>\n<tr>\n<td>A</td>\n<td>B</td>\n</tr>\n</table>"
+        result = enhanced_markdown_to_obsidian(md)
+        self.assertIn("| A | B |", result)
+        self.assertNotIn("| --- |", result)
+        self.assertNotIn("<table", result)
+
+    def test_html_table_pipe_in_cell_escaped(self) -> None:
+        md = '<table header-row="true">\n<tr>\n<td>A|B</td>\n</tr>\n</table>'
+        result = enhanced_markdown_to_obsidian(md)
+        self.assertIn(r"A\|B", result)
+
+    def test_span_color_tag_stripped(self) -> None:
+        result = enhanced_markdown_to_obsidian('<span color="gray">**`레퍼런스`**</span>로 표시합니다.')
+        self.assertIn("**`레퍼런스`**", result)
+        self.assertNotIn("<span", result)
+
+    def test_html_callout_converted_to_blockquote(self) -> None:
+        md = '<callout color="gray">\n\t제목\n\t내용입니다.\n</callout>'
+        result = enhanced_markdown_to_obsidian(md)
+        self.assertIn("> 제목", result)
+        self.assertIn("> 내용입니다.", result)
+        self.assertNotIn("<callout", result)
+
+    def test_html_callout_empty_lines_become_bare_blockquote(self) -> None:
+        md = '<callout color="gray">\n\tA\n\n\tB\n</callout>'
+        result = enhanced_markdown_to_obsidian(md)
+        self.assertIn("> A", result)
+        self.assertIn(">", result)
+        self.assertIn("> B", result)
+
+    def test_audio_tag_converted_to_embed_link(self) -> None:
+        url = "https://example.com/podcast.mp3"
+        result = enhanced_markdown_to_obsidian(f'<audio src="{url}"/>')
+        self.assertEqual(result, f"![]({url})")
+        self.assertNotIn("<audio", result)
+
+    def test_audio_open_close_tag_converted(self) -> None:
+        url = "https://example.com/sound.mp3"
+        result = enhanced_markdown_to_obsidian(f'<audio src="{url}"></audio>')
+        self.assertEqual(result, f"![]({url})")
+
+    def test_bookmark_with_title_converted_to_link(self) -> None:
+        result = enhanced_markdown_to_obsidian('<bookmark url="https://example.com" title="예제 사이트"/>')
+        self.assertEqual(result, "[예제 사이트](https://example.com)")
+        self.assertNotIn("<bookmark", result)
+
+    def test_bookmark_without_title_uses_url_as_text(self) -> None:
+        result = enhanced_markdown_to_obsidian('<bookmark url="https://example.com"/>')
+        self.assertEqual(result, "[https://example.com](https://example.com)")
+        self.assertNotIn("<bookmark", result)
+
+    def test_file_block_converted_to_link(self) -> None:
+        result = enhanced_markdown_to_obsidian('<file url="https://example.com/doc.pdf" name="문서.pdf"/>')
+        self.assertEqual(result, "[문서.pdf](https://example.com/doc.pdf)")
+        self.assertNotIn("<file", result)
+
+    def test_pdf_block_converted_to_link(self) -> None:
+        result = enhanced_markdown_to_obsidian('<pdf url="https://example.com/report.pdf"/>')
+        self.assertEqual(result, "[PDF](https://example.com/report.pdf)")
+        self.assertNotIn("<pdf", result)
+
+    def test_user_mention_becomes_plain_text(self) -> None:
+        result = enhanced_markdown_to_obsidian('<mention type="user" id="abc123">@홍길동</mention>')
+        self.assertEqual(result, "@홍길동")
+        self.assertNotIn("<mention", result)
+
+    def test_date_mention_becomes_plain_text(self) -> None:
+        result = enhanced_markdown_to_obsidian('<mention type="date" start="2025-01-01">2025년 1월 1일</mention>')
+        self.assertEqual(result, "2025년 1월 1일")
+        self.assertNotIn("<mention", result)
+
+    def test_database_mention_becomes_plain_text(self) -> None:
+        result = enhanced_markdown_to_obsidian('<mention type="database" id="xyz">내 데이터베이스</mention>')
+        self.assertEqual(result, "내 데이터베이스")
+        self.assertNotIn("<mention", result)
+
+    def test_page_mention_in_markdown_still_resolves_to_wikilink(self) -> None:
+        page_id = normalize_notion_page_id("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+        link_context = make_link_context(local={page_id: "notes/target"})
+        result = enhanced_markdown_to_obsidian(
+            f'<mention type="page" id="{page_id}">대상 페이지</mention>',
+            link_context=link_context,
+        )
+        self.assertIn("[[notes/target", result)
+        self.assertNotIn("<mention", result)
+
 
 if __name__ == "__main__":
     unittest.main()

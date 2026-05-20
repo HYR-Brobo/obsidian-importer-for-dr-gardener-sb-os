@@ -93,6 +93,28 @@ def enhanced_markdown_to_obsidian(
     markdown = re.sub(r'<empty-block\s*/?>', '\n', markdown)
     markdown = re.sub(r'<unknown[^>]*/>', '', markdown)
     markdown = re.sub(r'\s*\{color="[^"]*"\}', '', markdown)
+    markdown = re.sub(r'<span[^>]*>(.*?)</span>', r'\1', markdown, flags=re.DOTALL)
+
+    # <callout color="..."> → 블록인용문
+    markdown = _convert_html_callouts(markdown)
+
+    # video/audio 블록 → 마크다운 임베드
+    markdown = re.sub(
+        r'<video\s+src="([^"]+)"\s*(?:/>|></video>)',
+        lambda m: f"![]({m.group(1)})",
+        markdown,
+    )
+    markdown = re.sub(
+        r'<audio\s+src="([^"]+)"\s*(?:/>|></audio>)',
+        lambda m: f"![]({m.group(1)})",
+        markdown,
+    )
+
+    # bookmark / file / pdf 블록 → 마크다운 링크
+    markdown = _convert_linked_blocks(markdown)
+
+    # HTML 테이블 → 마크다운 파이프 테이블
+    markdown = _convert_html_tables(markdown)
 
     # toggle 처리 (<details><summary>)
     if expand_toggles:
@@ -126,6 +148,85 @@ def enhanced_markdown_to_obsidian(
     output = _apply_obsidian_link_conversion(output, link_context=link_context, reference_ids=reference_ids)
 
     return output.strip()
+
+
+def _convert_linked_blocks(markdown: str) -> str:
+    def bookmark_to_md(match: re.Match) -> str:
+        tag = match.group(0)
+        url_m = re.search(r'url="([^"]*)"', tag)
+        title_m = re.search(r'title="([^"]*)"', tag)
+        url = url_m.group(1) if url_m else ""
+        title = title_m.group(1) if title_m else url
+        return f"[{title or url}]({url})" if url else ""
+
+    def file_to_md(match: re.Match) -> str:
+        tag = match.group(0)
+        url_m = re.search(r'url="([^"]*)"', tag)
+        name_m = re.search(r'name="([^"]*)"', tag)
+        url = url_m.group(1) if url_m else ""
+        name = name_m.group(1) if name_m else url
+        return f"[{name or url}]({url})" if url else ""
+
+    def pdf_to_md(match: re.Match) -> str:
+        tag = match.group(0)
+        url_m = re.search(r'url="([^"]*)"', tag)
+        url = url_m.group(1) if url_m else ""
+        return f"[PDF]({url})" if url else ""
+
+    markdown = re.sub(r'<bookmark\s[^>]*/>', bookmark_to_md, markdown)
+    markdown = re.sub(r'<file\s[^>]*/>', file_to_md, markdown)
+    markdown = re.sub(r'<pdf\s[^>]*/>', pdf_to_md, markdown)
+    return markdown
+
+
+def _convert_html_callouts(markdown: str) -> str:
+    def callout_to_blockquote(match: re.Match) -> str:
+        body = match.group(1)
+        lines = body.split('\n')
+        result = []
+        for line in lines:
+            stripped = line.strip()
+            result.append(f"> {stripped}" if stripped else ">")
+        while result and result[0] == ">":
+            result.pop(0)
+        while result and result[-1] == ">":
+            result.pop()
+        return "\n".join(result)
+
+    return re.sub(r'<callout[^>]*>(.*?)</callout>', callout_to_blockquote, markdown, flags=re.DOTALL)
+
+
+def _convert_html_tables(markdown: str) -> str:
+    def table_to_md(match: re.Match) -> str:
+        table_html = match.group(0)
+        has_header = 'header-row="true"' in table_html
+
+        rows = re.findall(r'<tr>(.*?)</tr>', table_html, re.DOTALL)
+        if not rows:
+            return table_html
+
+        md_rows = []
+        for row_html in rows:
+            cells = re.findall(r'<t[dh][^>]*>(.*?)</t[dh]>', row_html, re.DOTALL)
+            cells = [c.strip().replace('\n', ' ').replace('|', r'\|') for c in cells]
+            if cells:
+                md_rows.append(cells)
+
+        if not md_rows:
+            return table_html
+
+        col_count = max(len(row) for row in md_rows)
+        lines = []
+        for i, row in enumerate(md_rows):
+            while len(row) < col_count:
+                row.append("")
+            lines.append("| " + " | ".join(row) + " |")
+            if i == 0 and has_header:
+                lines.append("| " + " | ".join(["---"] * col_count) + " |")
+
+        return "\n".join(lines)
+
+    return re.sub(r'<table[^>]*>.*?</table>', table_to_md, markdown, flags=re.DOTALL)
 
 
 def _expand_toggles(markdown: str) -> str:
@@ -175,6 +276,12 @@ def _apply_obsidian_link_conversion(
     markdown = re.sub(
         r'<mention-page url="([^"]+)"\s*/>',
         replace_mention_page_url,
+        markdown,
+    )
+    # user / date / database mention → 텍스트만 추출
+    markdown = re.sub(
+        r'<mention\s+type="(?!page)[^"]*"[^>]*>([^<]+)</mention>',
+        r'\1',
         markdown,
     )
     return markdown
