@@ -36,14 +36,7 @@ class ProjectsRendererTests(unittest.TestCase):
                 }
             },
             link_context=LinkContext(local_by_page_id={}, notes_by_slug={}, future_by_page_id={}),
-            block_children_provider=lambda block_id: [
-                {
-                    "id": f"{block_id}-p1",
-                    "type": "paragraph",
-                    "has_children": False,
-                    "paragraph": {"rich_text": [{"plain_text": "본문 메모", "annotations": {}}]},
-                }
-            ],
+            markdown_provider=lambda _: "본문 메모",
             relation_property_provider=lambda _page_id, _property_id: [],
         )
 

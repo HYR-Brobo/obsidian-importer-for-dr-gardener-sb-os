@@ -151,9 +151,8 @@ def run_fetch(options: RunOptions) -> None:
     render_context = RenderContext(
         lookup=build_lookup(snapshot.managed_pages),
         link_context=snapshot.link_context,
-        block_children_provider=notion_client.get_blocks,
-        relation_property_provider=notion_client.get_relation_property_items,
         markdown_provider=notion_client.get_page_markdown,
+        relation_property_provider=notion_client.get_relation_property_items,
     )
 
     diary_counts = write_diary_pages(

@@ -32,22 +32,9 @@ class TasksRendererTests(unittest.TestCase):
                 notes_by_slug={},
                 future_by_page_id={note_id: "mirror/notes/linked-note"},
             ),
-            block_children_provider=lambda block_id: [
-                {
-                    "id": f"{block_id}-p1",
-                    "type": "paragraph",
-                    "has_children": False,
-                    "paragraph": {
-                        "rich_text": [
-                            {
-                                "plain_text": "본문 노트",
-                                "annotations": {},
-                                "mention": {"type": "page", "page": {"id": note_id}},
-                            }
-                        ]
-                    },
-                }
-            ],
+            markdown_provider=lambda _: (
+                f'<mention type="page" id="{note_id}">본문 노트</mention>'
+            ),
             relation_property_provider=lambda _page_id, _property_id: [],
         )
 

@@ -14,7 +14,6 @@ StatePageEntry = dict[str, str | list[str]]
 StatePageMap = dict[str, StatePageEntry]
 PropertyNames = str | tuple[str, ...] | list[str]
 
-BlockChildrenProvider = Callable[[str], list[dict]]
 MarkdownProvider = Callable[[str], str]
 RelationPropertyProvider = Callable[[str, str], list[dict]]
 SectionRenderer = Callable[[Page, "RenderContext"], "RenderedPage"]
@@ -52,9 +51,8 @@ class LinkContext:
 class RenderContext:
     lookup: RelationLookup
     link_context: LinkContext
-    block_children_provider: BlockChildrenProvider
+    markdown_provider: MarkdownProvider
     relation_property_provider: RelationPropertyProvider
-    markdown_provider: MarkdownProvider | None = None
 
 
 @dataclass(frozen=True)

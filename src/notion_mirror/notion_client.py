@@ -180,28 +180,6 @@ class NotionClient:
                 print(f"  {label}: {len(pages)}개 로드 중...", flush=True)
         return pages
 
-    def get_blocks(self, block_id: str) -> list[dict]:
-        url = f"https://api.notion.com/v1/blocks/{block_id}/children"
-        blocks: list[dict] = []
-        has_more = True
-        cursor: str | None = None
-        while has_more:
-            params = {"page_size": 100}
-            if cursor:
-                params["start_cursor"] = cursor
-            response = self.notion_request(
-                "GET",
-                url,
-                params=params,
-                timeout=30,
-                request_name=f"block children {block_id}",
-            )
-            data = response.json()
-            blocks.extend(data["results"])
-            has_more = data.get("has_more", False)
-            cursor = data.get("next_cursor")
-        return blocks
-
     def get_page(self, page_id: str) -> dict:
         from notion_mirror.link_index import normalize_notion_page_id
 
@@ -265,17 +243,4 @@ class NotionClient:
             timeout=30,
             request_name=f"page markdown {normalized_page_id}",
         )
-        data = response.json()
-        markdown = data.get("markdown", "")
-        truncated = data.get("truncated", False)
-
-        if truncated:
-            unknown_block_ids = data.get("unknown_block_ids", [])
-            if unknown_block_ids:
-                print(
-                    f"Warning: Page {normalized_page_id} was truncated. "
-                    f"Unknown block IDs: {len(unknown_block_ids)}",
-                    file=sys.stderr,
-                )
-
-        return markdown
+        return response.json().get("markdown", "")

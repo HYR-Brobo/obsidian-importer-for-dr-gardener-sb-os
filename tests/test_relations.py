@@ -17,7 +17,7 @@ class RelationsTests(unittest.TestCase):
         return RenderContext(
             lookup={},
             link_context=LinkContext(local_by_page_id={}, notes_by_slug={}, future_by_page_id={}),
-            block_children_provider=lambda _block_id: [],
+            markdown_provider=lambda _: "",
             relation_property_provider=relation_provider,
         )
 
@@ -60,7 +60,7 @@ class RelationsTests(unittest.TestCase):
                 }
             },
             link_context=LinkContext(local_by_page_id={}, notes_by_slug={}, future_by_page_id={}),
-            block_children_provider=lambda _block_id: [],
+            markdown_provider=lambda _: "",
             relation_property_provider=lambda _page_id, _property_id: [],
         )
         reference_ids: set[str] = set()
@@ -89,7 +89,7 @@ class RelationsTests(unittest.TestCase):
                 }
             },
             link_context=LinkContext(local_by_page_id={}, notes_by_slug={}, future_by_page_id={}),
-            block_children_provider=lambda _block_id: [],
+            markdown_provider=lambda _: "",
             relation_property_provider=lambda _page_id, _property_id: [],
         )
 
