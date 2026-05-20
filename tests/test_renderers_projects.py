@@ -12,7 +12,7 @@ from notion_mirror.renderers.projects import render_project
 
 
 class ProjectsRendererTests(unittest.TestCase):
-    def test_project_body_is_rendered_into_memo_section(self) -> None:
+    def test_project_renders_without_memo_section(self) -> None:
         project_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         note_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
         page = {
@@ -42,8 +42,8 @@ class ProjectsRendererTests(unittest.TestCase):
 
         rendered = render_project(page, context)
 
-        self.assertIn("## 메모", rendered.content)
-        self.assertIn("본문 메모", rendered.content)
+        self.assertNotIn("## 메모", rendered.content)
+        self.assertNotIn("본문 메모", rendered.content)
         self.assertIn("[[mirror/notes/linked-note|연결 노트]]", rendered.content)
 
 

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from notion_mirror.link_index import get_page_id
-from notion_mirror.markdown_renderer import render_page_body
 from notion_mirror.models import RenderContext, RenderedPage
 from notion_mirror.renderers.common import AREA_RELATION_PROPERTIES, NOTE_RELATION_PROPERTIES, TASK_RELATION_PROPERTIES
 from notion_mirror.renderers.common import finalize_rendered_page, fmt_list, get_date, get_status, get_title, resolve_page_relations
@@ -19,7 +18,6 @@ def render_project(page: dict, context: RenderContext) -> RenderedPage:
     goals = resolve_page_relations(page, "목표", context, reference_ids=reference_ids)
     tasks = resolve_page_relations(page, TASK_RELATION_PROPERTIES, context, reference_ids=reference_ids)
     notes = resolve_page_relations(page, NOTE_RELATION_PROPERTIES, context, reference_ids=reference_ids)
-    body = render_page_body(page, context, reference_ids=reference_ids)
     frontmatter = build_frontmatter(
         page,
         title,
@@ -56,8 +54,6 @@ def render_project(page: dict, context: RenderContext) -> RenderedPage:
 
 {fmt_list(notes)}
 """
-    if body:
-        content += f"\n## 메모\n\n{body}\n"
     return finalize_rendered_page(
         build_filename(title, get_page_id(page)),
         content,
