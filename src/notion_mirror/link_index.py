@@ -149,6 +149,13 @@ def build_link_context(
     )
 
 
+def _alias_from_target(target: str) -> str:
+    """Derive a human-readable alias from a vault link target path."""
+    stem = Path(target).name
+    stem = re.sub(r"-{1,2}[0-9a-f]{8}$", "", stem)
+    return stem.replace("-", " ").strip()
+
+
 def resolve_obsidian_page_link(
     text: str,
     page_id: str,
@@ -165,5 +172,5 @@ def resolve_obsidian_page_link(
     if not target:
         return None
 
-    alias = text or page_id
+    alias = text if text else _alias_from_target(target)
     return format_obsidian_wikilink(target, alias)
