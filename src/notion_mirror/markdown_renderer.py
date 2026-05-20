@@ -235,9 +235,14 @@ def enhanced_markdown_to_obsidian(
     - Callout blocks (::: callout -> > emoji)
     - Columns (<columns> tags -> plain text)
     - Toggles (<details> tags -> keep as-is or expand)
+    - Empty blocks (<empty-block/> -> blank lines)
+    - Unknown tags (<unknown> -> removed)
     - Internal Notion links -> Obsidian links
     """
     import re
+
+    markdown = re.sub(r'<empty-block\s*/?>', '\n', markdown)
+    markdown = re.sub(r'<unknown[^>]*/?>', '', markdown)
 
     lines = markdown.split("\n")
     result: list[str] = []
