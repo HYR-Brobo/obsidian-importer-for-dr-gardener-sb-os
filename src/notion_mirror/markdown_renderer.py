@@ -309,8 +309,9 @@ def _apply_obsidian_link_conversion(
 ) -> str:
     """Convert Notion page mentions/links in markdown to Obsidian links."""
     import re
+    from notion_mirror.link_index import extract_notion_page_id
 
-    def replace_link(match):
+    def replace_link_with_text(match):
         page_id = match.group(1)
         link_text = match.group(2)
 
@@ -323,9 +324,30 @@ def _apply_obsidian_link_conversion(
 
         return match.group(0)
 
+    def replace_mention_page_url(match):
+        url = match.group(1)
+        page_id = extract_notion_page_id(url)
+        if not page_id:
+            return match.group(0)
+
+        if reference_ids is not None:
+            reference_ids.add(page_id)
+
+        obsidian_link = resolve_obsidian_page_link("", page_id, link_context)
+        if obsidian_link is not None:
+            return obsidian_link
+
+        return match.group(0)
+
     markdown = re.sub(
         r'<mention type="page" id="([^"]+)">([^<]+)</mention>',
-        replace_link,
+        replace_link_with_text,
+        markdown,
+    )
+
+    markdown = re.sub(
+        r'<mention-page url="([^"]+)"\s*/>',
+        replace_mention_page_url,
         markdown,
     )
 
