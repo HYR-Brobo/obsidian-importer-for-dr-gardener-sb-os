@@ -147,8 +147,8 @@ class NotionClient:
                 body["sorts"] = sorts
             if filter_obj is not None:
                 body["filter"] = filter_obj
-            if in_trash is not None:
-                body["in_trash"] = in_trash
+            if in_trash:
+                body["in_trash"] = True
             if limit is not None:
                 remaining = limit - len(pages)
                 if remaining <= 0:
