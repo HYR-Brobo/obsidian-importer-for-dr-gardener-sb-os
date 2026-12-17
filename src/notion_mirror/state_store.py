@@ -49,7 +49,7 @@ class StateStore:
             "managed": {section: self.make_state_section() for section in self.sections},
         }
 
-    def load_state(self) -> dict:
+    def load_state(self, *, preserve_cursors=False) -> dict:
         state = self.empty_state()
         if not self.paths.state_file.exists():
             return state
@@ -73,6 +73,7 @@ class StateStore:
                 pages=pages,
                 known_paths=section_raw.get("known_paths", []),
                 last_successful_sync_at=(
+                    section_raw.get("last_successful_sync_at") if preserve_cursors else
                     section_raw.get("last_successful_sync_at") or raw.get("last_run")
                     if has_existing_section_state
                     else None
@@ -81,10 +82,13 @@ class StateStore:
         return state
 
     def save_state(self, state: dict) -> None:
-        self.paths.state_file.write_text(
+        temporary = self.paths.state_file.with_suffix(".tmp")
+        temporary.write_text(
             json.dumps(state, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
+
+        temporary.replace(self.paths.state_file)
 
     def is_within_mirror(self, path: Path) -> bool:
         mirror_root = self.paths.mirror.resolve(strict=False)

@@ -20,6 +20,8 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--week", action="store_true", help=messages.OPTION_HELP_WEEK)
     parser.add_argument("--delete", dest="prune", action="store_true", help=messages.OPTION_HELP_DELETE)
     parser.add_argument("--prune", dest="prune", action="store_true", help=argparse.SUPPRESS)
+    from uuid import UUID
+    parser.add_argument("--page-id", action="append", type=UUID, help=messages.OPTION_HELP_PAGE)
     return parser
 
 
@@ -51,6 +53,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     else:
         args.window_days = None
 
+    if args.page_id:
+        if args.all or args.test or args.window_days:
+            parser.error("--page-id conflicts with full, test and window modes")
+        args.page_id = [value.hex for value in args.page_id]
     return args
 
 

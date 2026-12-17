@@ -194,11 +194,17 @@ python scripts/fetch.py --test
 
 기본 실행인 `python scripts/fetch.py`는 전체를 매번 다시 받지 않습니다.
 
-- 우선 로컬 `mirror/`에 이미 있는 관리 파일의 최신 수정 시각을 봅니다.
-- 그 값이 없으면 이전 실행에서 저장한 `last_successful_sync_at`을 사용합니다.
+- 기간 옵션이 있으면 해당 기간을 사용합니다. 기본 실행은 섹션별 마지막 성공 시각(`last_successful_sync_at`)부터 조회합니다.
+- 유효한 성공 시각이 없을 때만 로컬 관리 파일의 최신 수정 시각을 사용합니다.
 - 중복 누락을 줄이기 위해 10분 오버랩을 둔 뒤 `last_edited_time` 기준으로 다시 조회합니다.
 
 즉, 평소에는 기본 실행만으로 최근 변경분을 따라가고, 필요할 때만 `--all`이나 `--Nday`를 쓰는 구조입니다.
+
+### 병렬 처리와 중단 후 재개
+
+`.env`에서 `NOTION_CONCURRENCY`(기본 4, 1~8), `NOTION_RATE_LIMIT_RPS`(초당 요청 수, 기본 2.8, 0이면 속도 제한 해제), `SYNC_CHECKPOINT_INTERVAL`(배치 크기, 기본 50, 최소 1)을 조정할 수 있습니다.
+
+파일을 쓴 배치마다 `mirror/.state.json`에 진행 상황을 저장합니다. 전체 성공 시에만 동기화 시각을 갱신합니다. 중단 후 같은 증분 명령을 다시 실행하면 수정 시각과 경로가 일치하고 파일이 존재하는 페이지를 건너뜁니다. 참조 갱신 대상과 `--all`, `--test`는 다시 렌더링하며 `--test`는 상태를 저장하지 않습니다.
 
 ### 변경된 페이지 외에도 다시 렌더링하는 경우
 
@@ -295,3 +301,19 @@ python -m unittest discover -s tests
 - 실제 적용된 vault 경로
 
 Windows에서 경로 보정이 일어나면 그 내용도 같이 표시됩니다.
+
+## 페이지 단위 동기화와 웹훅
+
+선택 설정인 `POST_SYNC_INDEX_PYTHON`과 `POST_SYNC_INDEX_SCRIPT`를 지정하면 웹훅 페이지 동기화 성공 후 변경·삭제된 Markdown 파일만 외부에서 증분 색인합니다. 제한 시간은 `POST_SYNC_INDEX_TIMEOUT_SECONDS`(기본 120초)로 조절합니다. 색인 실패는 노션 미러링 실패나 재시도를 유발하지 않으며, `webhook.log`에 `index=...`로 결과를 기록합니다.
+
+`python scripts/fetch.py --page-id <PAGE_ID> --page-id <OTHER_PAGE_ID>`로
+페이지와 참조 문서를 다시 가져옵니다. 증분 동기화 시각은 유지됩니다.
+`--delete`를 추가하면 휴지통, 보관 또는 404인 관리 파일을 제거합니다.
+접근 권한이 사라져도 404가 반환될 수 있습니다.
+
+웹훅 라우터에서 `python scripts/webhook_enqueue.py --page-id <PAGE_ID> --event-type page.content_updated`를 호출합니다.
+표준 라이브러리만 사용하는 큐가 같은 페이지의 이벤트를 합치고 별도 프로세스
+`webhook_runner.py`를 실행합니다. 러너는 30초간 편집이 없거나 최초 이벤트에서
+120초가 지나면 삭제 동기화를 포함해 처리하며 실패 시 최대 3회 시도합니다.
+빈 큐로 10초가 지나면 종료합니다. 시간 설정은 .env.example, 처리 기록은
+.webhook_runtime/webhook.log에서 확인합니다.

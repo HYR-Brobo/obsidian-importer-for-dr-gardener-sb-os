@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 from datetime import datetime, timedelta, timezone
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from notion_mirror import messages
 from notion_mirror.link_index import build_link_context, get_page_id, normalize_notion_page_id
@@ -20,7 +21,7 @@ def to_iso_z(value: datetime) -> str:
 
 
 def parse_iso_datetime(value: str | None) -> datetime | None:
-    if not value:
+    if not isinstance(value, str) or not value:
         return None
     normalized = value.strip()
     if normalized.endswith("Z"):
@@ -40,9 +41,11 @@ class SyncEngine:
         notion_client: NotionClient,
         state_store: StateStore,
         specs: dict[str, SectionSpec],
+        concurrency: int = 4,
     ) -> None:
         self.notion_client = notion_client
         self.state_store = state_store
+        self.concurrency = concurrency
         self.specs = specs
         self.sections = list(specs.keys())
         self.para_specs = [spec for spec in specs.values() if spec.group == "para"]
@@ -71,14 +74,14 @@ class SyncEngine:
         if parsed_window is not None:
             return to_iso_z(parsed_window)
 
-        local_cursor = self.state_store.get_latest_local_managed_timestamp(section)
-        if local_cursor is not None:
-            return to_iso_z(local_cursor - timedelta(seconds=SYNC_OVERLAP_SECONDS))
-
         raw_cursor = section_state.get("last_successful_sync_at")
         parsed_cursor = parse_iso_datetime(raw_cursor)
         if parsed_cursor is not None:
             return to_iso_z(parsed_cursor - timedelta(seconds=SYNC_OVERLAP_SECONDS))
+
+        local_cursor = self.state_store.get_latest_local_managed_timestamp(section)
+        if local_cursor is not None:
+            return to_iso_z(local_cursor - timedelta(seconds=SYNC_OVERLAP_SECONDS))
 
         return None
 
@@ -114,17 +117,13 @@ class SyncEngine:
         page_catalog: dict[str, dict],
     ) -> dict[str, list[dict]]:
         fetched: dict[str, list[dict]] = {section: [] for section in self.sections}
-        for page_id in sorted(page_ids):
-            entry = page_catalog.get(page_id)
-            if not entry:
-                continue
-            section = entry.get("section", "")
-            if section not in fetched:
-                continue
-            page = self.notion_client.get_page(page_id)
-            if not is_live_page(page):
-                continue
-            fetched[section].append(page)
+        ids = [pid for pid in sorted(page_ids) if page_catalog.get(pid, {}).get("section") in fetched]
+        with ThreadPoolExecutor(max_workers=self.concurrency) as pool:
+            mapper = pool.map if self.concurrency > 1 and len(ids) > 1 else map
+            getter = getattr(self.notion_client, "get_page_or_none", self.notion_client.get_page)
+            for pid, page in zip(ids, mapper(getter, ids)):
+                if page and is_live_page(page):
+                    fetched[page_catalog[pid]["section"]].append(page)
         return fetched
 
     def query_section_pages(
@@ -132,6 +131,7 @@ class SyncEngine:
         spec: SectionSpec,
         options: RunOptions,
         section_state: dict,
+        *, settle: bool = False,
     ) -> tuple[list[dict], list[str], StatePageMap]:
         minimum_window_start = None
         if options.incremental and options.window_days is not None:
@@ -142,6 +142,11 @@ class SyncEngine:
             if options.incremental
             else None
         )
+        if settle:
+            started = parse_iso_datetime(options.sync_started_at)
+            if started:
+                floor = started - timedelta(seconds=SYNC_OVERLAP_SECONDS)
+                cursor = to_iso_z(max(parse_iso_datetime(cursor) or floor, floor))
         sorts = [{"property": "날짜", "direction": "descending"}] if spec.sort_by_date else None
         if cursor:
             live_pages = self.notion_client.query_data_source_filtered(
@@ -230,6 +235,7 @@ class SyncEngine:
                     spec,
                     options,
                     section_state,
+                    settle=True,
                 )
                 merged_pages, merged_retired = self.merge_incremental_section_results(
                     settled_pages.get(section, []),
@@ -350,6 +356,7 @@ class SyncEngine:
             for section in self.sections
         }
 
+        forced = set()
         render_pages = queried_pages
         managed_pages: dict[str, StatePageMap] = {}
 
@@ -370,6 +377,7 @@ class SyncEngine:
                 for section in self.sections
                 for page in queried_pages.get(section, [])
             }
+            forced = referrer_page_ids.copy()
             referrer_page_ids -= already_queried_ids
 
             if referrer_page_ids:
@@ -397,6 +405,7 @@ class SyncEngine:
 
         print()
         return MirrorSnapshot(
+            referrer_ids=forced,
             diary_pages=render_pages["diary"],
             para_pages={spec.key: render_pages[spec.key] for spec in self.para_specs},
             link_context=link_context,
@@ -461,3 +470,30 @@ class SyncEngine:
 
         self.state_store.save_state(final_state)
         return deleted_paths
+
+    def targeted_pages(self, ids, managed, result):
+        from uuid import UUID
+        from notion_mirror.notion_client import is_live_page
+
+        sources = {spec.data_source_id.replace("-", "").lower(): key
+                   for key, spec in self.specs.items()}
+        catalog = self.state_store.build_page_catalog(managed)
+        reverse = self.state_store.build_reverse_reference_index(managed)
+        pending = list(dict.fromkeys(UUID(value).hex for value in ids))
+        roots = set(pending)
+        seen = set(pending)
+        for pid in pending:
+            page = self.notion_client.get_page_or_none(pid)
+            old = catalog.get(pid)
+            live = page is not None and is_live_page(page)
+            parent = (page.get("parent") or {}) if live else {}
+            source = (parent.get("data_source_id") or "").replace("-", "").lower()
+            section = sources.get(source) if source else (old or {}).get("section")
+            if not section:
+                result.skipped_page_ids.append(pid)
+                continue
+            if pid in roots or not live or not old or old["path"] != self.state_store.build_output_relpath(section, page):
+                for ref in sorted(reverse.get(pid, set()) - seen):
+                    pending.append(ref)
+                    seen.add(ref)
+            yield pid, section, page if live else None, old

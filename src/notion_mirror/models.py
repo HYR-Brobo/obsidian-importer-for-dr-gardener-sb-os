@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +69,7 @@ class MirrorSnapshot:
     link_context: LinkContext
     managed_pages: dict[str, StatePageMap]
     retired_page_ids: dict[str, list[str]]
+    referrer_ids: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -92,3 +93,14 @@ class AppConfig:
     diary_data_source_id: str
     data_source_ids: dict[str, str]
     paths: MirrorPaths
+    concurrency: int = 4
+    rate_limit_rps: float = 2.8
+    checkpoint_interval: int = 50
+
+
+@dataclass
+class TargetedSyncResult:
+    updated_paths: list[str]
+    deleted_paths: list[str]
+    skipped_page_ids: list[str]
+    errors: int

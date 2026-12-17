@@ -11,3 +11,6 @@ __pycache__/
 tmp_tests/
 second-brain-os-skill
 .claude
+
+.venv/
+.webhook_runtime/

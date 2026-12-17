@@ -20,15 +20,19 @@ class CliSurfaceTests(unittest.TestCase):
     def test_help_text_is_preserved(self) -> None:
         help_text = build_argument_parser().format_help()
         expected = (
-            "usage: fetch.py [-h] [--all] [--test] [--day] [--week] [--delete]\n\n"
-            "Notion → Obsidian mirror 복사\n\n"
+            "usage: fetch.py [-h] [--all] [--test] [--day] [--week] [--delete]\n"
+            "                [--page-id PAGE_ID]\n"
+            "\n"
+            "Notion → Obsidian mirror 복사\n"
+            "\n"
             "options:\n"
-            "  -h, --help  show this help message and exit\n"
-            "  --all       전체 덮어쓰기\n"
-            "  --test      DB별 10개만 처리\n"
-            "  --day       최근 1일 변경 범위를 재검사\n"
-            "  --week      최근 7일 변경 범위를 재검사\n"
-            "  --delete    휴지통 조회 기반 삭제 동기화\n"
+            "  -h, --help         show this help message and exit\n"
+            "  --all              전체 덮어쓰기\n"
+            "  --test             DB별 10개만 처리\n"
+            "  --day              최근 1일 변경 범위를 재검사\n"
+            "  --week             최근 7일 변경 범위를 재검사\n"
+            "  --delete           휴지통 조회 기반 삭제 동기화\n"
+            "  --page-id PAGE_ID  Sync one page (repeatable)\n"
         )
         self.assertEqual(help_text, expected)
 

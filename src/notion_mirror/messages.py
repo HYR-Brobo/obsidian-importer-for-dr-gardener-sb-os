@@ -64,3 +64,5 @@ RETRY_TRANSPORT = (
 )
 RETRY_HTTP = "  {request_name} retry {attempt}/{max_attempts} after HTTP {status_code}"
 REQUEST_ERROR = "  {request_name} error {status_code}: {body}"
+
+OPTION_HELP_PAGE = "Sync one page (repeatable)"

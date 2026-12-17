@@ -95,4 +95,23 @@ def load_config() -> AppConfig:
         diary_data_source_id=diary_data_source_id,
         data_source_ids=data_source_ids,
         paths=paths,
+        concurrency=max(1, min(8, int(os.getenv("NOTION_CONCURRENCY") or 4))),
+        rate_limit_rps=max(0.0, float(os.getenv("NOTION_RATE_LIMIT_RPS") or 2.8)),
+        checkpoint_interval=max(1, int(os.getenv("SYNC_CHECKPOINT_INTERVAL") or 50)),
     )
+
+
+def post_sync_index_settings():
+    load_project_env()
+    python = os.getenv("POST_SYNC_INDEX_PYTHON", "").strip()
+    script = os.getenv("POST_SYNC_INDEX_SCRIPT", "").strip()
+    if not python or not script:
+        return None
+    timeout = max(1.0, float(os.getenv("POST_SYNC_INDEX_TIMEOUT_SECONDS", "120")))
+    return python, script, timeout
+
+
+def webhook_timing():
+    load_project_env()
+    return tuple(max(0, float(os.getenv(f"WEBHOOK_{name}_SECONDS", default)))
+                 for name, default in (("DEBOUNCE", 30), ("MAX_WAIT", 120), ("IDLE_EXIT", 10)))

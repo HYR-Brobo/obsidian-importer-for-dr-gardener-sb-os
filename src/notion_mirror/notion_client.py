@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 import time
 from urllib.parse import quote
 
@@ -16,11 +17,37 @@ def is_live_page(page: dict) -> bool:
     return not page.get("in_trash", False) and not page.get("archived", False)
 
 
+class RateLimiter:
+    def __init__(self, rate_per_second=2.8, burst=3):
+        self.rate = rate_per_second
+        self.capacity = self.tokens = burst
+        self.updated = time.monotonic()
+        self.paused_until = 0.0
+        self.lock = threading.Lock()
+
+    def pause_for(self, seconds):
+        with self.lock:
+            self.paused_until = max(self.paused_until, time.monotonic() + seconds)
+
+    def acquire(self):
+        while self.rate > 0:
+            with self.lock:
+                now = time.monotonic()
+                self.tokens = min(self.capacity, self.tokens + (now - self.updated) * self.rate)
+                self.updated = now
+                delay = max(self.paused_until - now, (1 - self.tokens) / self.rate)
+                if delay <= 0:
+                    self.tokens -= 1
+                    return
+            time.sleep(delay)
+
+
 class NotionClient:
     def __init__(
         self,
         api_key: str,
         *,
+        rate_limit_rps: float = 2.8,
         notion_version: str = "2026-03-11",
         retry_attempts: int = NOTION_RETRY_ATTEMPTS,
         retry_backoff_seconds: float = NOTION_RETRY_BACKOFF_SECONDS,
@@ -34,6 +61,18 @@ class NotionClient:
         }
         self.relation_property_cache: dict[tuple[str, str], list[dict]] = {}
 
+        self.rate_limiter = RateLimiter(rate_limit_rps)
+        self._local = threading.local()
+        self._cache_lock = threading.Lock()
+
+    def _session(self):
+        if not hasattr(self._local, "session"):
+            session = requests.Session()
+            for scheme in ("https://", "http://"):
+                session.mount(scheme, requests.adapters.HTTPAdapter(pool_connections=8, pool_maxsize=8))
+            self._local.session = session
+        return self._local.session
+
     def notion_request(
         self,
         method: str,
@@ -46,7 +85,8 @@ class NotionClient:
     ) -> requests.Response:
         for attempt in range(1, self.retry_attempts + 1):
             try:
-                response = requests.request(
+                self.rate_limiter.acquire()
+                response = self._session().request(
                     method,
                     url,
                     headers=self.headers,
@@ -75,13 +115,14 @@ class NotionClient:
                 return response
 
             should_retry = response.status_code == 429 or 500 <= response.status_code < 600
+            if should_retry:
+                try:
+                    wait_seconds = float(response.headers.get("Retry-After"))
+                except (TypeError, ValueError):
+                    wait_seconds = self.retry_backoff_seconds * attempt
+                if response.status_code == 429:
+                    self.rate_limiter.pause_for(wait_seconds)
             if should_retry and attempt < self.retry_attempts:
-                retry_after = response.headers.get("Retry-After")
-                wait_seconds = (
-                    float(retry_after)
-                    if retry_after
-                    else self.retry_backoff_seconds * attempt
-                )
                 print(
                     messages.RETRY_HTTP.format(
                         request_name=request_name,
@@ -91,9 +132,12 @@ class NotionClient:
                     ),
                     file=sys.stderr,
                 )
-                time.sleep(wait_seconds)
+                if response.status_code != 429 or not self.rate_limiter.rate:
+                    time.sleep(wait_seconds)
                 continue
 
+            if response.status_code == 404 and request_name.startswith("page "):
+                response.raise_for_status()
             print(
                 messages.REQUEST_ERROR.format(
                     request_name=request_name,
@@ -147,8 +191,8 @@ class NotionClient:
                 body["sorts"] = sorts
             if filter_obj is not None:
                 body["filter"] = filter_obj
-            if in_trash is not None:
-                body["in_trash"] = in_trash
+            if in_trash:
+                body["in_trash"] = True
             if limit is not None:
                 remaining = limit - len(pages)
                 if remaining <= 0:
@@ -217,7 +261,8 @@ class NotionClient:
 
     def get_relation_property_items(self, page_id: str, property_id: str) -> list[dict]:
         cache_key = (page_id, property_id)
-        cached = self.relation_property_cache.get(cache_key)
+        with self._cache_lock:
+            cached = self.relation_property_cache.get(cache_key)
         if cached is not None:
             return cached
 
@@ -250,5 +295,14 @@ class NotionClient:
             has_more = data.get("has_more", False)
             cursor = data.get("next_cursor")
 
-        self.relation_property_cache[cache_key] = relations
+        with self._cache_lock:
+            self.relation_property_cache[cache_key] = relations
         return relations
+
+    def get_page_or_none(self, page_id: str) -> dict | None:
+        try:
+            return self.get_page(page_id)
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code == 404:
+                return None
+            raise
