@@ -10,6 +10,8 @@ TASK_RELATION_PROPERTIES = ("할 일", "할일")
 NOTE_RELATION_PROPERTIES = ("노트",)
 RELATED_NOTE_RELATION_PROPERTIES = ("연결된 노트", "노트")
 BOOK_RELATION_PROPERTIES = ("연결된 책", "책")
+ROUTINE_RELATION_PROPERTIES = ("루틴",)
+DAILY_RELATION_PROPERTIES = ("일별 요약",)
 
 
 def iter_property_names(prop_names: PropertyNames) -> list[str]:
@@ -37,6 +39,44 @@ def get_select(props: dict, key: str) -> str:
 def get_date(props: dict, key: str) -> str:
     value = ((props.get(key) or {}).get("date") or {}).get("start", "")
     return value[:10] if value else ""
+
+
+def get_checkbox(props: dict, key: str) -> bool:
+    return bool((props.get(key) or {}).get("checkbox", False))
+
+
+def get_url(props: dict, key: str = "URL") -> str:
+    return (props.get(key) or {}).get("url") or ""
+
+
+def get_number(props: dict, key: str):
+    return (props.get(key) or {}).get("number")
+
+
+def get_multi_select(props: dict, key: str) -> list[str]:
+    return [option["name"] for option in (props.get(key) or {}).get("multi_select", []) if option.get("name")]
+
+
+def get_rich_text(props: dict, key: str) -> str:
+    rich_text = (props.get(key) or {}).get("rich_text") or []
+    return rich_text_to_md(rich_text) if rich_text else ""
+
+
+def get_created(props: dict, key: str = "생성 일시") -> str:
+    return ((props.get(key) or {}).get("created_time") or "")[:10]
+
+
+def resolve_relation_titles(page: dict, prop_names: PropertyNames, context: RenderContext) -> list[str]:
+    """Titles of related pages that are not mirrored (e.g. Mood)."""
+    provider = getattr(context, "page_title_provider", None)
+    titles: list[str] = []
+    for relation in get_page_relations(page, prop_names, context):
+        relation_id = normalize_notion_page_id(relation.get("id", "")) or relation.get("id", "")
+        info = context.lookup.get(relation_id)
+        title = info["title"] if info else (provider(relation_id) if provider and relation_id else "")
+        if title:
+            titles.append(title)
+    return titles
 
 
 def fmt_list(links: list[str]) -> str:

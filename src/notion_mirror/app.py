@@ -132,6 +132,27 @@ def write_para_pages(config, store, snapshot, context, options, state, specs):
     return _write_sections(config, store, snapshot, context, options, state, specs)
 
 
+def make_title_provider(notion_client: NotionClient):
+    """Cached titles for related pages outside the mirror (e.g. Mood)."""
+    cache: dict[str, str] = {}
+
+    def provide(page_id: str) -> str:
+        if page_id not in cache:
+            try:
+                page = notion_client.get_page_or_none(page_id)
+            except Exception:
+                page = None
+            title = ""
+            for prop in ((page or {}).get("properties") or {}).values():
+                if prop.get("type") == "title":
+                    title = "".join(part.get("plain_text", "") for part in prop.get("title", []))
+                    break
+            cache[page_id] = title
+        return cache[page_id]
+
+    return provide
+
+
 def run_fetch(options: RunOptions) -> None:
     config = load_config()
     with exclusive(config.paths.mirror / ".sync.lock"):
@@ -153,6 +174,7 @@ def _fetch(options, config):
         link_context=snapshot.link_context,
         block_children_provider=notion_client.get_blocks,
         relation_property_provider=notion_client.get_relation_property_items,
+        page_title_provider=make_title_provider(notion_client),
     )
 
     diary_counts = write_diary_pages(
@@ -236,7 +258,8 @@ def run_targeted_sync(page_ids, prune=False) -> TargetedSyncResult:
                 links.local_by_page_id.pop(pid, None)
         context = RenderContext(lookup=build_lookup(future), link_context=links,
                                 block_children_provider=client.get_blocks,
-                                relation_property_provider=client.get_relation_property_items)
+                                relation_property_provider=client.get_relation_property_items,
+                                page_title_provider=make_title_provider(client))
         # Finish network-dependent rendering before retiring any files.
         rendered = {}
         for pid, key, page, _ in changes:

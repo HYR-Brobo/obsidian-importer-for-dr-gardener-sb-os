@@ -19,7 +19,7 @@ LLM wiki에 관심이 있거나 AI한테 나에 대한 자료를 사료로 주�
 
 ## 대상 섹션
 
-이 프로젝트는 아래 8개 데이터소스를 관리합니다.
+이 프로젝트는 아래 8개 데이터소스를 관리합니다. 선택 환경 변수를 넣으면 2개가 더 추가됩니다.
 
 - `diary`
 - `diarybooks`
@@ -29,6 +29,10 @@ LLM wiki에 관심이 있거나 AI한테 나에 대한 자료를 사료로 주�
 - `tasks`
 - `notes`
 - `books`
+- `routines` (선택, `NOTION_ROUTINES_DATA_SOURCE_ID` — 루틴)
+- `daily` (선택, `NOTION_DAILY_DATA_SOURCE_ID` — 더 스택룸 일별 요약)
+
+수식·롤업 값(연속 일수, 완료율 등)은 날짜가 바뀌어도 `last_edited_time`이 바뀌지 않아 사본이 금방 낡으므로 미러에 옮기지 않습니다. 일기의 `기분`(Mood)은 미러 섹션 없이 이름만 frontmatter `mood`에 기록합니다.
 
 ## 요구 사항
 

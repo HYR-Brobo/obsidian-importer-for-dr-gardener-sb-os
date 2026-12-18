@@ -9,6 +9,10 @@ from dotenv import dotenv_values
 from notion_mirror.models import AppConfig, MirrorPaths
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+OPTIONAL_DATA_SOURCES = {
+    "routines": "NOTION_ROUTINES_DATA_SOURCE_ID",
+    "daily": "NOTION_DAILY_DATA_SOURCE_ID",
+}
 ENV_FILE = PROJECT_ROOT / ".env"
 ENV_LOCAL_FILE = PROJECT_ROOT / ".env.local"
 
@@ -85,6 +89,11 @@ def load_config() -> AppConfig:
         "notes": require_env("NOTION_NOTES_DATA_SOURCE_ID"),
         "books": require_env("NOTION_BOOKS_DATA_SOURCE_ID"),
     }
+    # Newer template DBs: mirrored only when configured, so older templates keep working.
+    for key, env_name in OPTIONAL_DATA_SOURCES.items():
+        value = os.environ.get(env_name, "").strip()
+        if value:
+            data_source_ids[key] = value
 
     return AppConfig(
         project_root=PROJECT_ROOT,

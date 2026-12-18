@@ -3,16 +3,18 @@ from __future__ import annotations
 from notion_mirror.models import AppConfig, SectionSpec
 from notion_mirror.renderers.areas import render_area
 from notion_mirror.renderers.books import render_book
+from notion_mirror.renderers.daily import render_daily
 from notion_mirror.renderers.diary import render_diary
 from notion_mirror.renderers.diarybooks import render_diarybook
 from notion_mirror.renderers.goals import render_goal
 from notion_mirror.renderers.notes import render_note
 from notion_mirror.renderers.projects import render_project
+from notion_mirror.renderers.routines import render_routine
 from notion_mirror.renderers.tasks import render_task
 
 
 def build_section_specs(config: AppConfig) -> dict[str, SectionSpec]:
-    return {
+    specs = {
         "diary": SectionSpec(
             key="diary",
             label="일기",
@@ -72,6 +74,24 @@ def build_section_specs(config: AppConfig) -> dict[str, SectionSpec]:
             renderer=render_book,
         ),
     }
+    if "routines" in config.data_source_ids:
+        specs["routines"] = SectionSpec(
+            key="routines",
+            label="루틴",
+            data_source_id=config.data_source_ids["routines"],
+            output_dir="routines",
+            renderer=render_routine,
+        )
+    if "daily" in config.data_source_ids:
+        specs["daily"] = SectionSpec(
+            key="daily",
+            label="일별 요약",
+            data_source_id=config.data_source_ids["daily"],
+            output_dir="daily",
+            renderer=render_daily,
+            sort_by_date=True,
+        )
+    return specs
 
 
 def managed_sections(specs: dict[str, SectionSpec]) -> list[str]:

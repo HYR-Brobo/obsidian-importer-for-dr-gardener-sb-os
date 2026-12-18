@@ -16,6 +16,7 @@ PropertyNames = str | tuple[str, ...] | list[str]
 
 BlockChildrenProvider = Callable[[str], list[dict]]
 RelationPropertyProvider = Callable[[str, str], list[dict]]
+PageTitleProvider = Callable[[str], str]
 SectionRenderer = Callable[[Page, "RenderContext"], "RenderedPage"]
 
 
@@ -53,6 +54,7 @@ class RenderContext:
     link_context: LinkContext
     block_children_provider: BlockChildrenProvider
     relation_property_provider: RelationPropertyProvider
+    page_title_provider: PageTitleProvider | None = None
 
 
 @dataclass(frozen=True)
